@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block kicker %}Monitor problem · {{ when }}{% endblock %}
+{% block title %}The retirement monitor hit an error{% endblock %}
+{% block body %}
+<tr><td style="padding:12px 24px;font-size:15px;line-height:1.6;">
+<p style="margin:0 0 12px 0;">The <strong>{{ kind }}</strong> job failed, so alerts may be missing until it's fixed. You'll get at most one of these per day.</p>
+<pre style="white-space:pre-wrap;font-size:12px;background:#faf9f6;border-radius:8px;padding:12px;margin:0;">{{ error }}</pre>
+<p style="margin:12px 0 0 0;font-size:13px;color:#6b6760;">Logs: data/monitor.log in the Retirement folder.</p>
+</td></tr>
+{% endblock %}

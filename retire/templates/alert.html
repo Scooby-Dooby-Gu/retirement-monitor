@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+{% macro color(x) %}{{ '#1a7f37' if x >= 0 else '#cf222e' }}{% endmacro %}
+{% block kicker %}Big move · {{ move.date }}{% endblock %}
+{% block title %}{{ name }} ({{ move.ticker }}) {{ move.raw_pct | pct }}{% if t %}: {{ t.headline }}{% endif %}{% endblock %}
+{% block body %}
+<tr><td style="padding:12px 24px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="font-size:14px;">
+<tr>
+  <td style="padding:10px;background:#faf9f6;border-radius:8px;" width="33%">
+    <div style="color:#6b6760;font-size:12px;">{{ move.ticker }} today</div>
+    <div style="font-size:20px;font-weight:650;color:{{ color(move.raw_pct) }};">{{ move.raw_pct | pct }}</div>
+    <div style="color:#6b6760;font-size:12px;">${{ '%.2f' % move.price }}</div>
+  </td>
+  <td width="8"></td>
+  <td style="padding:10px;background:#faf9f6;border-radius:8px;" width="33%">
+    <div style="color:#6b6760;font-size:12px;">Sector ({{ move.benchmark }})</div>
+    <div style="font-size:20px;font-weight:650;color:{{ color(move.benchmark_pct) }};">{{ move.benchmark_pct | pct }}</div>
+    <div style="color:#6b6760;font-size:12px;">{{ '%.1f' % (move.z | abs) }}× a typical day</div>
+  </td>
+  <td width="8"></td>
+  <td style="padding:10px;background:#faf9f6;border-radius:8px;" width="33%">
+    <div style="color:#6b6760;font-size:12px;">Your position today</div>
+    <div style="font-size:20px;font-weight:650;color:{{ color(position.day_change) }};">{{ position.day_change | signed_money }}</div>
+    <div style="color:#6b6760;font-size:12px;">worth {{ position.value | money }} ({{ '%.0f' % position.weight }}% of total)</div>
+  </td>
+</tr>
+</table>
+</td></tr>
+
+<tr><td style="padding:8px 24px;font-size:15px;line-height:1.6;">
+{% if t %}
+  <p style="margin:0 0 8px 0;">{{ t.summary }}</p>
+  <p style="margin:0;font-size:13px;color:#6b6760;">
+    Likely cause: <strong>{{ t.catalyst_type | replace('_', ' ') }}</strong> ·
+    {{ 'company-specific' if t.company_specific else 'not company-specific' }} ·
+    {{ t.confidence }} confidence
+  </p>
+{% else %}
+  <p style="margin:0;">The AI summary wasn't available for this alert, so here are the most recent headlines as found.</p>
+{% endif %}
+</td></tr>
+
+{% if sources %}
+<tr><td style="padding:8px 24px 16px 24px;">
+<div style="font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:#6b6760;margin-bottom:6px;">Sources</div>
+{% for s in sources %}
+  <div style="font-size:14px;line-height:1.45;margin-bottom:8px;">
+    <a href="{{ s.url }}" style="color:#0b57d0;text-decoration:none;">{{ s.title }}</a><br>
+    <span style="font-size:12px;color:#8a857c;">{{ s.source }}{% if s.published %} · {{ s.published[:10] }}{% endif %}</span>
+  </div>
+{% endfor %}
+</td></tr>
+{% endif %}
+
+{% if calls %}
+<tr><td style="padding:8px 24px 16px 24px;">
+<div style="font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:#6b6760;margin-bottom:6px;">What the AI models suggest</div>
+{% for c in calls %}
+  <div style="font-size:14px;line-height:1.5;margin-bottom:10px;padding:10px;background:#faf9f6;border-radius:8px;">
+  {% if c.decision %}
+    <strong>{{ c.display }}:</strong>
+    <span style="font-weight:650;color:{{ '#cf222e' if c.decision == 'SELL' else '#1a7f37' }};">{{ c.decision }}</span>
+    <span style="font-size:12px;color:#6b6760;">· {{ '%.0f' % (c.p_sell * 100) }}% chance it's lower in a month</span>
+    {% if c.model != 'jev' %}<div style="font-size:13px;color:#3d3a35;margin-top:4px;">{{ c.reasoning }}</div>
+    {% else %}<div style="font-size:12px;color:#8a857c;margin-top:2px;">Jev gives a call and odds, but no reasons.</div>{% endif %}
+  {% else %}
+    <strong>{{ c.display }}:</strong> <span style="color:#8a857c;">no answer this time</span>
+  {% endif %}
+  </div>
+{% endfor %}
+<div style="font-size:12px;line-height:1.5;color:#8a857c;">
+Automated opinions on whether to sell the whole position or hold it (buying more not considered), shown for
+comparison. In back-tests on past alerts, none of them reliably beat simple rules. Not advice.
+</div>
+</td></tr>
+{% endif %}
+
+<tr><td style="padding:0 24px 16px 24px;font-size:13px;color:#6b6760;">
+Portfolio today: {{ snap.total_value | money }} ({{ snap.day_change | signed_money }}).
+</td></tr>
+{% endblock %}

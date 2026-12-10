@@ -1,0 +1,76 @@
+{% extends "base.html" %}
+{% macro color(x) %}{{ '#1a7f37' if x >= 0 else '#cf222e' }}{% endmacro %}
+{% block kicker %}Monthly recap · {{ s.month_name }} {{ s.year }}{% endblock %}
+{% block title %}Portfolio {{ s.month_pct | pct }} in {{ s.month_name }}{% endblock %}
+{% block body %}
+<tr><td style="padding:12px 24px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="font-size:14px;">
+<tr>
+  <td style="padding:10px;background:#faf9f6;border-radius:8px;" width="33%">
+    <div style="color:#6b6760;font-size:12px;">Total value</div>
+    <div style="font-size:20px;font-weight:650;">{{ s.total_end | kmoney }}</div>
+    <div style="font-size:12px;color:{{ color(s.month_change) }};">{{ s.month_change | signed_money }} this month</div>
+  </td>
+  <td width="8"></td>
+  <td style="padding:10px;background:#faf9f6;border-radius:8px;" width="33%">
+    <div style="color:#6b6760;font-size:12px;">Year to date</div>
+    <div style="font-size:20px;font-weight:650;color:{{ color(s.ytd_pct) }};">{{ s.ytd_pct | pct }}</div>
+    {% if s.benchmarks.SPY %}<div style="font-size:12px;color:#6b6760;">S&amp;P 500 {{ s.benchmarks.SPY.ytd_pct | pct }}</div>{% endif %}
+  </td>
+  <td width="8"></td>
+  <td style="padding:10px;background:#faf9f6;border-radius:8px;" width="33%">
+    <div style="color:#6b6760;font-size:12px;">Vs. what you paid</div>
+    <div style="font-size:20px;font-weight:650;color:{{ color(s.unrealized) }};">{{ s.unrealized_pct | pct }}</div>
+    <div style="font-size:12px;color:#6b6760;">{{ s.unrealized | signed_money }}</div>
+  </td>
+</tr>
+</table>
+</td></tr>
+
+<tr><td style="padding:8px 24px;font-size:15px;line-height:1.6;">
+{% if n %}
+  {% for p in n.paragraphs %}<p style="margin:0 0 12px 0;">{{ p }}</p>{% endfor %}
+  {% if n.watch_items %}
+  <div style="font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:#6b6760;margin:4px 0 6px 0;">Worth watching</div>
+  <ul style="margin:0 0 8px 0;padding-left:20px;">{% for w in n.watch_items %}<li style="margin-bottom:4px;">{{ w }}</li>{% endfor %}</ul>
+  {% endif %}
+{% else %}
+  <p style="margin:0;color:#6b6760;">The written summary wasn't available this month; the numbers below are complete.</p>
+{% endif %}
+</td></tr>
+
+<tr><td style="padding:8px 24px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="font-size:13px;border-collapse:collapse;">
+<tr style="color:#6b6760;text-align:right;">
+  <td style="text-align:left;padding:6px 4px;border-bottom:1px solid #e4e0d8;">Holding</td>
+  <td style="padding:6px 4px;border-bottom:1px solid #e4e0d8;">Month</td>
+  <td style="padding:6px 4px;border-bottom:1px solid #e4e0d8;">YTD</td>
+  <td style="padding:6px 4px;border-bottom:1px solid #e4e0d8;">Value</td>
+  <td style="padding:6px 4px;border-bottom:1px solid #e4e0d8;">Vs. cost</td>
+</tr>
+{% for h in s.holdings %}
+<tr style="text-align:right;">
+  <td style="text-align:left;padding:6px 4px;border-bottom:1px solid #f1eee8;"><strong>{{ h.ticker }}</strong> <span style="color:#8a857c;">{{ h.name }}</span></td>
+  <td style="padding:6px 4px;border-bottom:1px solid #f1eee8;color:{{ color(h.month_pct) }};">{{ h.month_pct | pct }}</td>
+  <td style="padding:6px 4px;border-bottom:1px solid #f1eee8;color:{{ color(h.ytd_pct) }};">{{ h.ytd_pct | pct }}</td>
+  <td style="padding:6px 4px;border-bottom:1px solid #f1eee8;">{{ h.value_end | money }}</td>
+  <td style="padding:6px 4px;border-bottom:1px solid #f1eee8;color:{{ color(h.unrealized) }};">{{ h.unrealized_pct | pct }}</td>
+</tr>
+{% endfor %}
+{% for b, v in s.benchmarks.items() %}
+<tr style="text-align:right;color:#8a857c;">
+  <td style="text-align:left;padding:6px 4px;">{{ b }} <span>benchmark</span></td>
+  <td style="padding:6px 4px;">{{ v.month_pct | pct }}</td>
+  <td style="padding:6px 4px;">{{ v.ytd_pct | pct }}</td>
+  <td></td><td></td>
+</tr>
+{% endfor %}
+</table>
+</td></tr>
+
+<tr><td style="padding:8px 24px;font-size:13px;color:#6b6760;line-height:1.6;">
+{% for a in s.accounts.values() %}{{ a.owner }}: {{ a.value_end | money }} ({{ a.month_pct | pct }}){% if not loop.last %} · {% endif %}{% endfor %}
+<br>{{ alerts | length }} news alert{{ '' if alerts | length == 1 else 's' }} this month{% for a in alerts %}{% if loop.first %}: {% endif %}{{ a.ticker }} {{ a.raw_pct | pct }} on {{ a.date[5:] }}{% if not loop.last %}, {% endif %}{% endfor %}.
+<br>Returns assume today's holdings were held all period.
+</td></tr>
+{% endblock %}

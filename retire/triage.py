@@ -1,0 +1,108 @@
+"""News triage agent: given a flagged move and the recent news, decide what (if anything) explains it."""
+from __future__ import annotations
+
+import json
+import logging
+import re
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from . import llm, news
+from .detector import Move
+
+log = logging.getLogger(__name__)
+FIGURE_RE = re.compile(r"[$%]|\d+\.\d+|\d+\s*percent", re.I)
+
+Catalyst = Literal[
+    "earnings", "guidance", "analyst_rating", "m_and_a", "legal_regulatory", "product",
+    "management_change", "capital_markets", "macro_or_sector", "no_clear_news", "other",
+]
+
+
+class Triage(BaseModel):
+    catalyst_type: Catalyst
+    company_specific: bool = Field(description="True if the move is driven by news about this company itself")
+    confidence: Literal["low", "medium", "high"]
+    headline: str = Field(description="What happened, max 12 words, no numbers")
+    summary: str = Field(description="2-3 plain-English sentences for a non-expert. No price or percentage figures.")
+    source_ids: list[int] = Field(description="ids of the news items that support the summary (max 3)")
+
+
+SYSTEM = """You are a careful financial news analyst helping a retired couple understand why one of their \
+stocks moved sharply today. You are given the move (already computed) and a numbered list of recent \
+headlines and SEC filings.
+
+Decide what most likely caused the move:
+- company_specific = true when the news is about this company (earnings, guidance, deal, lawsuit, product, \
+executive change, analyst up/downgrade, stock offering).
+- Use catalyst_type "macro_or_sector" only if the news shows the move is about the economy or the whole \
+industry rather than this company.
+- Use "no_clear_news" when nothing in the list plausibly explains a move this size. Never invent a cause.
+
+Rules:
+- Only use facts present in the provided items. Cite them with source_ids.
+- Do not include any numbers (prices, percentages, dollar amounts) in headline or summary; the email adds \
+verified figures separately.
+- Plain, calm language. No advice about buying or selling."""
+
+
+def _prompt(move: Move, name: str, items: list[news.Item]) -> str:
+    direction = "up" if move.raw_pct > 0 else "down"
+    listing = "\n".join(
+        f"[{i}] ({it.kind}, {it.source}, {it.published[:16]}) {it.title}" + (f" | {it.summary}" if it.summary else "")
+        for i, it in enumerate(items)
+    ) or "(no news items found)"
+    return (
+        f"Company: {name} ({move.ticker})\n"
+        f"Today the stock is {direction} {abs(move.raw_pct):.1f}%. Its sector benchmark {move.benchmark} "
+        f"moved {move.benchmark_pct:+.1f}%, so roughly {move.abnormal_pct:+.1f}% of the move is not explained "
+        f"by the sector ({abs(move.z):.1f}x its typical daily variation).\n\n"
+        f"Recent items:\n{listing}"
+    )
+
+
+def _check(items: list[news.Item]):
+    def check(t: Triage) -> str | None:
+        bad = [i for i in t.source_ids if i < 0 or i >= len(items)]
+        if bad:
+            return f"source_ids {bad} do not exist; valid ids are 0..{len(items) - 1}."
+        if FIGURE_RE.search(t.headline + " " + t.summary):
+            return "headline/summary must not contain prices, percentages or dollar amounts."
+        if re.search(r"\[\s*\d", t.summary):
+            return "do not put [n] citations in the summary text; use source_ids for citations."
+        if t.catalyst_type == "macro_or_sector" and t.company_specific:
+            return "catalyst_type macro_or_sector contradicts company_specific=true; pick the one the news supports."
+        if t.catalyst_type not in ("macro_or_sector", "no_clear_news", "other") and not t.company_specific:
+            return f"catalyst_type {t.catalyst_type} is company news, so company_specific should be true."
+        if t.catalyst_type != "no_clear_news" and not t.source_ids:
+            return "cite at least one source_id supporting the cause, or use no_clear_news."
+        return None
+    return check
+
+
+def triage(move: Move, name: str, llm_cfg: dict, triage_cfg: dict) -> dict:
+    """Returns a dict ready for the email template and the alert log. Never raises."""
+    items = news.gather(move.ticker, name, triage_cfg["news_lookback_days"], triage_cfg["max_headlines"])
+    result: dict = {"items": [it.to_dict() for it in items], "llm": None, "error": None}
+    try:
+        t, meta = llm.structured(llm_cfg, SYSTEM, _prompt(move, name, items), Triage, check=_check(items))
+        result["llm"] = t.model_dump() | {"meta": meta}
+        result["sources"] = [items[i].to_dict() for i in t.source_ids[:3]]
+    except llm.LLMError as exc:
+        log.error("triage failed for %s: %s", move.ticker, exc)
+        result["error"] = str(exc)
+        result["sources"] = [it.to_dict() for it in items[:5]]
+    return result
+
+
+def should_suppress(result: dict, triage_cfg: dict) -> bool:
+    t = result.get("llm")
+    return bool(
+        t and t["catalyst_type"] == "macro_or_sector" and not t["company_specific"]
+        and t["confidence"] in triage_cfg.get("suppress_macro_with_confidence", [])
+    )
+
+
+if __name__ == "__main__":  # quick manual test: python -m retire.triage
+    print(json.dumps(Triage.model_json_schema(), indent=2))

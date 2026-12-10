@@ -1,0 +1,381 @@
+"""Command line: python -m retire <command>"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import plistlib
+import subprocess
+import sys
+import traceback
+from datetime import datetime, time, timedelta
+from pathlib import Path
+
+from . import db, fmt, jobs, market, notify, portfolio
+from .config import DATA_DIR, ROOT, load_settings
+
+log = logging.getLogger("retire")
+LABEL = "com.retirement-monitor.tick"
+
+
+def _setup_logging(verbose: bool) -> None:
+    DATA_DIR.mkdir(exist_ok=True)
+    handlers = [logging.FileHandler(DATA_DIR / "monitor.log"), logging.StreamHandler(sys.stderr)]
+    logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO, handlers=handlers,
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    for noisy in ("httpx", "httpx2", "yfinance", "openai", "httpcore", "urllib3", "peewee"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+
+def cmd_status(settings, args) -> None:
+    closes = market.fetch_closes(settings.all_symbols, period="1mo")
+    snap = portfolio.snapshot(settings, closes)
+    print(f"As of {snap['as_of']} (delayed)\n")
+    print(f"{'':6} {'price':>9} {'day':>7} {'value':>10} {'weight':>7} {'vs cost':>8}")
+    for h in snap["holdings"]:
+        print(f"{h['ticker']:6} {h['price']:9.2f} {fmt.pct(h['day_pct']):>7} {fmt.money(h['value']):>10} "
+              f"{h['weight']:6.1f}% {fmt.pct(h['unrealized_pct']):>8}")
+    print()
+    for a in snap["accounts"].values():
+        print(f"{a['owner']:10} {fmt.money(a['value']):>10}  day {fmt.signed_money(a['day_change'])}")
+    print(f"{'Total':10} {fmt.money(snap['total_value']):>10}  day {fmt.signed_money(snap['day_change'])}  "
+          f"vs cost {fmt.signed_money(snap['total_value'] - snap['cost_basis'])}")
+
+
+def cmd_check(settings, args) -> None:
+    summary = jobs.run_check(settings, dry_run=args.dry_run, force=args.force, ignore_closed=args.ignore_closed)
+    if args.verbose:
+        print(json.dumps(summary, indent=2, default=str))
+    else:
+        for m in summary.get("moves", []):
+            flag = "  <-- FLAGGED" if m["flagged"] else ""
+            print(f"{m['ticker']:5} {m['raw_pct']:+6.2f}%  vs {m['benchmark']} {m['benchmark_pct']:+6.2f}%  "
+                  f"abnormal {m['abnormal_pct']:+6.2f}%  z {m['z']:+5.2f}{flag}")
+        print(json.dumps({k: v for k, v in summary.items() if k != "moves"}, indent=2, default=str))
+
+
+def cmd_recap(settings, args) -> None:
+    if args.month:
+        year, month = map(int, args.month.split("-"))
+    else:
+        year, month = jobs.previous_month(datetime.now(settings.tz).date())
+    print(json.dumps(jobs.run_recap(settings, year, month, dry_run=args.dry_run), indent=2, default=str))
+
+
+def cmd_tick(settings, args) -> None:
+    """Called every 15 minutes by launchd. Runs whatever is due; catches up after the Mac wakes from sleep."""
+    now = datetime.now(settings.tz)
+    sched = settings.schedule
+    _flush_outbox(settings)
+
+    if now.weekday() < 5:
+        due = []
+        for hhmm in sched["check_times"]:
+            slot_time = datetime.combine(now.date(), time.fromisoformat(hhmm), settings.tz)
+            slot = f"{now:%Y-%m-%d}T{hhmm}"
+            with db.connect() as conn:
+                done = db.run_done(conn, "check", slot)
+            if not done and slot_time <= now <= slot_time + timedelta(hours=4):
+                due.append(slot)
+        if due:
+            _guarded(settings, "check", due, lambda: jobs.run_check(settings))
+
+    y, m = jobs.previous_month(now.date())
+    recap_slot = f"{y}-{m:02d}"
+    recap_at = time.fromisoformat(sched["recap_time"])
+    with db.connect() as conn:
+        recap_done = db.run_done(conn, "recap", recap_slot)
+    if not recap_done and now.day >= sched["recap_day"] and now.time() >= recap_at:
+        _guarded(settings, "recap", [recap_slot], lambda: jobs.run_recap(settings, y, m))
+
+
+def _flush_outbox(settings) -> None:
+    """Resend emails that failed earlier. Runs on every tick, outside the check/recap windows."""
+    try:
+        result = notify.flush_outbox()
+    except Exception:  # noqa: BLE001
+        log.exception("outbox flush failed")
+        return
+    if result["sent"] or result["gave_up"]:
+        log.info("outbox: %s", result)
+    if result["gave_up"]:
+        jobs.send_failure(settings, "outbox", "Gave up resending after 7 days:\n" + "\n".join(result["gave_up"]))
+
+
+def _guarded(settings, kind: str, slots: list[str], fn) -> None:
+    try:
+        summary = fn()
+        status = summary.get("status", "ok")
+        detail = json.dumps({k: v for k, v in summary.items() if k != "moves"}, default=str)
+        log.info("%s %s -> %s", kind, slots, detail)
+        problems = list(summary.get("errors", []))
+        problems += [f"{a['ticker']}: {a['result']}" for a in summary.get("alerts", [])
+                     if str(a.get("result", "")).startswith("queued")]
+        if str(summary.get("result", "")).startswith("queued"):
+            problems.append(f"recap: {summary['result']}")
+        if problems:
+            jobs.send_failure(settings, kind, "Some emails or tickers had problems (queued emails are retried "
+                              "every 15 minutes):\n" + "\n".join(problems))
+    except Exception:  # noqa: BLE001
+        status, detail = "error", traceback.format_exc()
+        log.error("%s failed:\n%s", kind, detail)
+        jobs.send_failure(settings, kind, detail)
+    with db.connect() as conn:
+        for slot in slots:
+            db.record_run(conn, kind, slot, status, detail[:4000])
+
+
+def cmd_test_email(settings, args) -> None:
+    html = notify.render("failure.html", kind="test", error="This is a test email. If you can read it, delivery works.",
+                         when=datetime.now(settings.tz).strftime("%Y-%m-%d %H:%M"))
+    print(notify.send("Retirement monitor: test email", html, kind="test", dry_run=args.dry_run))
+
+
+def cmd_bench(settings, args) -> None:
+    """Compare models/backends on the triage task: speed and valid-JSON rate."""
+    from . import llm, triage
+    from .detector import Move
+    from .news import Item
+
+    move = Move("FIG", "IGV", "2026-09-03", 18.1, -12.4, -0.6, 1.4, -11.6, -4.8, True)
+    items = [
+        Item("filing", "8-K filed 2026-09-03 (items 2.02,9.01)", "SEC EDGAR", "2026-09-03", "https://sec.gov/x", "earnings results"),
+        Item("headline", "Figma shares slide after revenue outlook disappoints investors", "Reuters", "2026-09-03T21:10", "https://example.com/1"),
+        Item("headline", "Figma beats on quarterly revenue but trims full-year growth forecast", "CNBC", "2026-09-03T20:30", "https://example.com/2"),
+        Item("headline", "Software stocks mixed as Treasury yields edge higher", "MarketWatch", "2026-09-03T15:00", "https://example.com/3"),
+    ]
+    prompt = triage._prompt(move, "Figma", items)
+    models = args.models or [settings.llm["model"]]
+    for model in models:
+        base_url, _, name = model.rpartition("@") if "@" in model else (settings.llm["base_url"], "", model)
+        cfg = settings.llm | {"model": name, "base_url": base_url, "fallback_model": None}
+        if base_url != settings.llm["base_url"]:
+            cfg.pop("server", None)  # the managed llama-server only serves the configured base_url
+        times, tries, ok = [], [], 0
+        for _ in range(args.runs):
+            t0 = datetime.now()
+            try:
+                result, meta = llm.structured(cfg, triage.SYSTEM, prompt, triage.Triage, check=triage._check(items))
+                ok += 1
+                tries.append(meta["attempt"])
+                last = result
+            except llm.LLMError as exc:
+                last = exc
+            times.append((datetime.now() - t0).total_seconds())
+        print(f"\n{name} @ {base_url}\n  valid {ok}/{args.runs} (attempts needed: {tries}), "
+              f"seconds {', '.join(f'{t:.1f}' for t in times)}")
+        print(f"  last: {last.model_dump() if hasattr(last, 'model_dump') else last}")
+
+
+def cmd_prices(settings, args) -> None:
+    """Store daily open/high/low/close for every holding and benchmark, from the project start to today."""
+    from . import analytics
+
+    summary = analytics.update_prices(settings.all_symbols, start=args.start)
+    for sym, s in sorted(summary.items()):
+        print(f"{sym:5} {s['rows']:4} days  {s['first']} .. {s['last']}")
+    missing = sorted(set(settings.all_symbols) - set(summary))
+    if missing:
+        print(f"No data for: {', '.join(missing)}")
+    if args.csv and summary:
+        bars = analytics.load_ohlc(start=args.start)
+        out = DATA_DIR / "prices_ohlc.csv"
+        pd_rows = [b.assign(symbol=sym) for sym, b in bars.items()]
+        import pandas as pd
+        pd.concat(pd_rows).reset_index()[["symbol", "date", "open", "high", "low", "close", "adj_close", "volume"]] \
+            .to_csv(out, index=False)
+        print(f"Wrote {out}")
+
+
+def cmd_risk(settings, args) -> None:
+    from . import analytics
+
+    closes = market.fetch_closes(settings.all_symbols, period="2y")
+    rep = analytics.risk_report(settings, closes, lookback=args.lookback, as_of=args.as_of, level=args.level)
+    if args.json:
+        print(json.dumps(rep, indent=2, default=float))
+        return
+    conf = int(rep["confidence"] * 100)
+    print(f"Risk as of {rep['as_of']} ({rep['lookback_days']} trading days from {rep['start']}; "
+          f"current share counts, both accounts)\n")
+    print(f"{'':6} {'value':>10} {'weight':>7} {'vol/yr':>7} {'vol60d':>7} {'beta':>5} {'β sect':>6} "
+          f"{'VaR'+str(conf):>7} {'CVaR':>6} {'VaR $':>8} {'risk%':>6} {'maxDD':>7}")
+    for h in rep["holdings"]:
+        print(f"{h['ticker']:6} {fmt.money(h['value']):>10} {h['weight']:6.1f}% {h['vol_ann']:6.0f}% "
+              f"{h['vol_60d_ann']:6.0f}% {h['beta_spy']:5.2f} {h['beta_sector']:6.2f} {h['var_1d_pct']:6.1f}% "
+              f"{h['cvar_1d_pct']:5.1f}% {fmt.money(h['var_1d_usd']):>8} {h['risk_contrib_pct']:5.0f}% "
+              f"{h['max_drawdown_pct']:6.0f}%")
+    p = rep["portfolio"]
+    print(f"\nPortfolio {fmt.money(p['value'])}: volatility {p['vol_ann']:.0f}%/yr, beta to {rep['market']} "
+          f"{p['beta_spy']:.2f}, max drawdown {p['max_drawdown_pct']:.0f}%")
+    print(f"  1-day {conf}% VaR {p['var_1d_pct']:.1f}% ({fmt.money(p['var_1d_usd'])}); expected shortfall "
+          f"{p['cvar_1d_pct']:.1f}% ({fmt.money(p['cvar_1d_usd'])}); 10-day VaR {fmt.money(p['var_10d_usd'])}")
+    print(f"  Diversification ratio {p['diversification_ratio']:.2f} (1.0 = none); most correlated: "
+          + ", ".join(f"{c['a']}/{c['b']} {c['corr']:.2f}" for c in p["top_correlations"]))
+    print("\nVaR = loss not exceeded on 95% of days (historical). CVaR = average loss on the worst 5% of days. "
+          "risk% = share of portfolio variance.")
+
+
+def cmd_decide(settings, args) -> None:
+    """Ask the outside models for SELL/HOLD on alerts and log the answers."""
+    from . import decide
+
+    with db.connect() as conn:
+        alerts = [db.get_alert(conn, i) for i in args.alert] if args.alert else db.all_alerts(conn)
+    alerts = [a for a in alerts if a is not None]
+    if args.show:
+        with db.connect() as conn:
+            for a in alerts:
+                print(f"#{a['id']} {a['date']} {a['ticker']} {a['raw_pct']:+.1f}%")
+                for r in db.decisions_for(conn, a["id"]).values():
+                    print(decide.describe(r))
+        return
+    closes = _closes_for(settings, args)
+    for a in alerts:
+        rows = decide.decide_alert(settings, a["id"], closes, mode="backfill", models=args.models, redo=args.redo)
+        status = ", ".join(f"{r['model']} {r.get('decision') or 'ERROR'}" for r in rows) or "already decided"
+        print(f"#{a['id']} {a['date']} {a['ticker']} {a['raw_pct']:+.1f}%: {status}")
+        for r in rows:
+            if r.get("error"):
+                print(f"    {r['model']}: {r['error']}")
+
+
+def _closes_for(settings, args):
+    """Live database: fresh prices. A test database (--db): its stored prices only, no network."""
+    if not args.db:
+        return market.fetch_closes(settings.all_symbols, period="2y")
+    import pandas as pd
+    with db.connect() as conn:
+        rows = conn.execute("SELECT symbol, date, close FROM prices").fetchall()
+    closes = pd.DataFrame([tuple(r) for r in rows], columns=["symbol", "date", "close"]) \
+        .pivot(index="date", columns="symbol", values="close")
+    closes.index = pd.to_datetime(closes.index)
+    return closes.sort_index()
+
+
+def cmd_evalset(settings, args) -> None:
+    from . import evalset
+
+    out = Path(args.out)
+    print(json.dumps(evalset.build(settings, out, start=args.start, limit=args.limit), indent=2))
+    print(f"Next: python -m retire --db {out} decide --models opus jev opus_v2 jev_v2\n"
+          f"      python -m retire --db {out} backtest --no-update")
+
+
+def cmd_backtest(settings, args) -> None:
+    from . import analytics, backtest
+
+    if not (args.no_update or args.db):
+        analytics.update_prices(settings.tickers + ["SPY"])
+    rows = backtest.evaluate(settings)
+    if not rows:
+        print("Nothing to score yet: run `retire prices` and `retire decide` first.")
+        return
+    horizons = backtest.HORIZONS + ([] if args.db else ["latest"])
+    for rel in (False, True):
+        print("\n" + ("=" * 20) + (" VERSUS THE S&P 500 (did the stock lag SPY?) " if rel else
+                                     " ANY LOSS (was the stock lower?) ") + "=" * 20)
+        _print_backtest(backtest, rows, horizons, args, rel)
+    path = backtest.write_csv(rows, DATA_DIR / (f"{Path(args.db).stem}_backtest.csv" if args.db else "backtest.csv"))
+    print(f"\nValue added = dollars saved (or lost) versus holding, at both accounts' share counts; versus the "
+          f"S&P 500 it assumes the sale went into SPY. Per-alert detail: {path}")
+
+
+def _print_backtest(backtest, rows, horizons, args, rel) -> None:
+    for h in horizons:
+        summ = backtest.summarize(rows, h, common_only=not args.all, relative=rel)
+        if not summ:
+            print(f"\n{h} trading days: no completed alerts yet")
+            continue
+        label = "to latest close" if h == "latest" else f"{h} trading day{'s' if h != 1 else ''} after the alert"
+        star = "  (primary ranking)" if h == backtest.PRIMARY else ""
+        print(f"\n{label}, {summ[0]['n']} alerts{star}")
+        print(f"  {'rank':4} {'model':12} {'sells':>5} {'hit rate':>8} {'value added':>12} {'Brier':>6}")
+        rank = 0
+        for s in summ:
+            base = s["model"] in backtest.BASELINES
+            rank += 0 if base else 1
+            print(f"  {'' if base else rank:<4} {s['model']:12} {s['sells']:5} {s['hit_rate_pct']:7.0f}% "
+                  f"{fmt.signed_money(s['value_added_usd']):>12} {s['brier']:6.3f}")
+
+
+def cmd_install_schedule(settings, args) -> None:
+    DATA_DIR.mkdir(exist_ok=True)
+    plist = {
+        "Label": LABEL,
+        "ProgramArguments": [str(ROOT / ".venv/bin/python"), "-m", "retire", "tick"],
+        "WorkingDirectory": str(ROOT),
+        "StartInterval": 900,
+        "RunAtLoad": True,
+        "StandardOutPath": str(DATA_DIR / "launchd.out.log"),
+        "StandardErrorPath": str(DATA_DIR / "launchd.err.log"),
+    }
+    local = ROOT / "launchd" / f"{LABEL}.plist"
+    local.write_bytes(plistlib.dumps(plist))
+    print(f"Wrote {local}")
+    # Don't backfill: the first recap should be for the month that ends after installing.
+    y, m = jobs.previous_month(datetime.now(settings.tz).date())
+    with db.connect() as conn:
+        if not db.run_done(conn, "recap", f"{y}-{m:02d}"):
+            db.record_run(conn, "recap", f"{y}-{m:02d}", "ok", "skipped: before install")
+    target = Path.home() / "Library/LaunchAgents" / local.name
+    if not args.load:
+        print(f"To activate:  cp {local} {target} && launchctl load {target}")
+        return
+    target.write_bytes(local.read_bytes())
+    subprocess.run(["launchctl", "unload", str(target)], capture_output=True)
+    subprocess.run(["launchctl", "load", str(target)], check=True)
+    print(f"Loaded {target}; runs every 15 minutes.")
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(prog="retire", description="Retirement portfolio monitor")
+    p.add_argument("-v", "--verbose", action="store_true")
+    p.add_argument("--db", help="use another database, e.g. data/eval.db from `retire evalset`")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status", help="print current positions and values")
+    c = sub.add_parser("check", help="run the swing check now")
+    c.add_argument("--dry-run", action="store_true", help="write emails to out/ instead of sending")
+    c.add_argument("--force", nargs="*", metavar="TICKER", help="triage these tickers even if not flagged")
+    c.add_argument("--ignore-closed", action="store_true", help="run even if the market is closed today")
+    r = sub.add_parser("recap", help="send the monthly recap (default: previous month)")
+    r.add_argument("--month", help="YYYY-MM")
+    r.add_argument("--dry-run", action="store_true")
+    sub.add_parser("tick", help="run whatever is due (called by launchd)")
+    t = sub.add_parser("test-email", help="send a test email to EMAIL_TO")
+    t.add_argument("--dry-run", action="store_true")
+    b = sub.add_parser("bench", help="benchmark local models on the triage task")
+    b.add_argument("models", nargs="*", help="model names, or base_url@model to compare backends")
+    b.add_argument("--runs", type=int, default=3)
+    pr = sub.add_parser("prices", help="store daily open/close prices for backtesting")
+    pr.add_argument("--start", default="2026-09-30", help="first date (default: project start 2026-09-30)")
+    pr.add_argument("--csv", action="store_true", help="also write data/prices_ohlc.csv")
+    rk = sub.add_parser("risk", help="volatility, beta, VaR and drawdown for the portfolio")
+    rk.add_argument("--lookback", type=int, default=252, help="trading days (default 252 = 1 year)")
+    rk.add_argument("--as-of", help="YYYY-MM-DD (default: latest)")
+    rk.add_argument("--level", type=float, default=0.95, help="VaR confidence (0.95 or 0.99)")
+    rk.add_argument("--json", action="store_true")
+    dc = sub.add_parser("decide", help="ask Opus, Gemini Neon and Jev for SELL/HOLD on alerts (default: all)")
+    dc.add_argument("--alert", type=int, nargs="*", help="alert ids (default: every alert)")
+    dc.add_argument("--models", nargs="*", help="subset of: opus gemini_neon jev")
+    dc.add_argument("--redo", action="store_true", help="ask again even if already answered")
+    dc.add_argument("--show", action="store_true", help="print logged decisions instead of asking")
+    bt = sub.add_parser("backtest", help="score logged decisions against later prices and rank the models")
+    bt.add_argument("--all", action="store_true", help="include alerts not every model answered")
+    bt.add_argument("--no-update", action="store_true", help="don't refresh prices first")
+    ev = sub.add_parser("evalset", help="build a test database of every past big move (for prompt comparisons)")
+    ev.add_argument("--out", default=str(DATA_DIR / "eval.db"))
+    ev.add_argument("--start", default="2025-03-01")
+    ev.add_argument("--limit", type=int, help="cap the number of cases (spread evenly over time)")
+    i = sub.add_parser("install-schedule", help="write (and optionally load) the launchd job")
+    i.add_argument("--load", action="store_true")
+
+    args = p.parse_args(argv)
+    _setup_logging(args.verbose)
+    settings = load_settings()
+    if args.db:
+        db.DB_PATH = Path(args.db).resolve()
+    {"status": cmd_status, "check": cmd_check, "recap": cmd_recap, "tick": cmd_tick, "test-email": cmd_test_email,
+     "bench": cmd_bench, "install-schedule": cmd_install_schedule, "prices": cmd_prices, "risk": cmd_risk,
+     "decide": cmd_decide, "backtest": cmd_backtest, "evalset": cmd_evalset}[args.cmd](settings, args)

@@ -1,0 +1,711 @@
+# Retirement Monitor: Design Document
+
+*Last updated 2026-09-30.*
+
+## 1. Purpose
+
+**Job to be done:** Two account owners (Owner A and Owner B) want to stay up to date on their retirement accounts without logging in to the broker.
+
+This breaks down into four requirements:
+
+| Requirement | How it's met |
+|---|---|
+| Track portfolio positions | `portfolio.yaml` holds both accounts. Values are computed from delayed prices. |
+| Free stock data (delay is fine) | Yahoo Finance via `yfinance`, with Stooq and a local SQLite cache as backups |
+| Alert on big one-day moves caused by **company news**, not the economy or markets | Detector adjusts for the sector, then the **News Triage Agent** (Gemma) explains the move |
+| Monthly recap by email to both | **Recap Agent** (Gemma) writes a narrative over numbers calculated in code |
+| Use Gemma locally whenever possible | Every LLM call goes to `gemma4:12b-mlx` on Ollama. No cloud LLM is used. |
+
+**Non-goals:**
+- It never trades, holds broker credentials, or gives buy/sell advice.
+- It doesn't replace broker statements.
+
+---
+
+## 2. Core design principle: code computes, the model judges and writes
+
+The most important decision is **where the LLM is *not* used**.
+
+| Task | Owner | Why |
+|---|---|---|
+| Fetching prices | Code | Fixed logic; the model adds nothing |
+| Returns, beta, z-scores, portfolio value | Code | Math must be exact and repeatable. Small models make arithmetic mistakes. |
+| Deciding whether a move is unusual | Code (statistics) | Needs to be testable and tunable, and give the same answer on every run |
+| Finding news | Code (API calls) | Fixed logic; the model doesn't need to decide *whether* to search |
+| **Deciding what caused a move** | **Gemma** | Needs reading comprehension over messy headlines. This is judgment. |
+| **Explaining it in plain English** | **Gemma** | Writing |
+| **Summarizing a month for non-experts** | **Gemma** | Writing and choosing what to emphasize |
+| Checking the model's output | Code | Trust, but verify |
+| Formatting and sending email | Code | Fixed logic |
+
+The result is two **narrow agents** inside a **deterministic pipeline**. It is not one autonomous agent with a toolbox. This is deliberate:
+
+1. **Reliability with a 12B local model.** A small model does well on one well-scoped task with all the context it needs in the prompt. It does badly when it has to plan multiple steps, choose tools and keep state. Each Gemma call here is a single turn: it gets the evidence and returns a decision.
+2. **No made-up numbers in a financial email.** Gemma never produces a figure that goes into an email. Alert headlines and summaries are banned from containing figures. Recap narratives may only reuse figures that appear, word for word, in the facts block the code gave it. Both rules are enforced by code, not just by the prompt.
+3. **It degrades gracefully.** If Ollama is down or the model returns junk, the email still goes out with verified numbers and raw headlines. It just loses the prose.
+4. **It can be tested.** The detector and the validators have unit tests. The model is benchmarked on a fixed example (`retire bench`).
+
+### Why not a tool-calling agent for news?
+
+The original plan had the triage agent call news tools itself. During implementation I switched to **pre-fetching** instead: code collects news from every source and puts it in the prompt. Reasons:
+
+- There are only three sources, and all are cheap. Always querying all of them is simpler than letting the model choose.
+- Tool calling adds round trips and failure modes: bad arguments, loops, forgetting to call a tool. That risk is highest with small models.
+- Pre-fetched items get **numeric IDs**, so the model cites `source_ids: [4, 6]` and never writes URLs itself. That makes fabricated links impossible.
+
+---
+
+## 3. Agent 1: News Triage Agent
+
+**File:** `retire/triage.py` · **Runs:** only for moves the detector flagged (about once a week across these 8 holdings, based on backtesting 130 trading days: 22 flagged days).
+
+### 3.1 What reasoning it does
+
+Given a move that code has already confirmed is statistically unusual after adjusting for the sector, it answers four questions:
+
+1. **What caught the market's attention?** It picks one of 11 fixed categories (`earnings`, `guidance`, `analyst_rating`, `m_and_a`, `legal_regulatory`, `product`, `management_change`, `capital_markets`, `macro_or_sector`, `no_clear_news`, `other`).
+2. **Is it about this company?** (`company_specific`). This is a second check on the detector's statistical view.
+3. **How sure is it?** (`confidence`: low / medium / high).
+4. **How would you explain it to a smart non-expert?** A headline of at most 12 words and a 2–3 sentence summary, citing the supporting items.
+
+It is explicitly told to answer `no_clear_news` rather than guess. "It moved sharply and we don't know why" is still useful to know.
+
+### 3.2 How it does it
+
+```
+flagged Move ──► news.gather() ──► build prompt ──► Gemma (single turn, JSON) ──► validate ──► decide
+                  SEC 8-K/6-K        numbered items    temperature 0.2           schema +        send or
+                  Finnhub            + computed move    reasoning off             6 rules         suppress
+                  Google News RSS
+```
+
+1. **Gather evidence** (`news.gather`). It collects:
+   - SEC 8-K/6-K filings from the last 3 days. Item codes are translated to plain English, e.g. `2.02` → "earnings results".
+   - Finnhub company news.
+   - Google News RSS for `"<Company>" OR <TICKER> stock`.
+
+   Results are deduplicated by title. Filings come first, then the newest headlines, up to 12 items. Each source is optional and fails soft.
+2. **Build the prompt.** The system prompt defines the role and rules. The user message states the computed move in words and lists the numbered items.
+3. **Call Gemma** through `llm.structured()` (see §5). The response must match the `Triage` JSON schema.
+4. **Validate** with the checks below. Any failure is sent back to Gemma with the specific problem, for one corrective retry.
+5. **Decide:**
+   - An alert is **suppressed** only if Gemma says `macro_or_sector`, `company_specific=false`, and its confidence is medium or high.
+   - Otherwise an email goes out. `no_clear_news` still sends.
+
+### 3.3 Validators (code, not prompt)
+
+| Rule | Catches |
+|---|---|
+| `source_ids` must exist in the item list | Invented citations |
+| No `$`, `%`, decimals or "N percent" in headline/summary | Made-up or misquoted figures |
+| No `[n]` citation markers in the summary | Formatting noise (seen from `gemma4:e4b` in testing) |
+| `macro_or_sector` together with `company_specific=true` is rejected | Contradictory labels (seen from `gemma4:e4b` in testing) |
+| Company-type catalysts require `company_specific=true` | Contradictory labels |
+| A cited source is required unless `no_clear_news` | Unsupported claims |
+
+The validators came from real failures. During model selection, `gemma4:e4b` failed 3 of 3 runs even with retries, making exactly the contradictions and citation mistakes listed above. `gemma4:12b-mlx` passed 3 of 3 on the first attempt. That is why the smaller model was removed.
+
+### 3.4 Exact prompts sent to Gemma
+
+**System prompt** (verbatim from `triage.py`):
+
+```text
+You are a careful financial news analyst helping a retired couple understand why one of their stocks moved sharply today. You are given the move (already computed) and a numbered list of recent headlines and SEC filings.
+
+Decide what most likely caused the move:
+- company_specific = true when the news is about this company (earnings, guidance, deal, lawsuit, product, executive change, analyst up/downgrade, stock offering).
+- Use catalyst_type "macro_or_sector" only if the news shows the move is about the economy or the whole industry rather than this company.
+- Use "no_clear_news" when nothing in the list plausibly explains a move this size. Never invent a cause.
+
+Rules:
+- Only use facts present in the provided items. Cite them with source_ids.
+- Do not include any numbers (prices, percentages, dollar amounts) in headline or summary; the email adds verified figures separately.
+- Plain, calm language. No advice about buying or selling.
+```
+
+**User message template** (built by `_prompt()`):
+
+```text
+Company: {name} ({ticker})
+Today the stock is {up|down} {|raw_pct|:.1f}%. Its sector benchmark {benchmark} moved {benchmark_pct:+.1f}%, so roughly {abnormal_pct:+.1f}% of the move is not explained by the sector ({|z|:.1f}x its typical daily variation).
+
+Recent items:
+[0] ({kind}, {source}, {published}) {title} | {summary if any}
+[1] ...
+```
+
+**Schema text appended to the user message.** Ollama's MLX engine doesn't support native constrained output, so this is added automatically (see §5):
+
+```text
+Respond with ONLY a JSON object (no prose, no code fences) matching this JSON Schema:
+{"properties": {"catalyst_type": {"enum": ["earnings","guidance","analyst_rating","m_and_a","legal_regulatory","product","management_change","capital_markets","macro_or_sector","no_clear_news","other"], ...}, "company_specific": {"type":"boolean", "description":"True if the move is driven by news about this company itself"}, "confidence": {"enum":["low","medium","high"]}, "headline": {"description":"What happened, max 12 words, no numbers"}, "summary": {"description":"2-3 plain-English sentences for a non-expert. No price or percentage figures."}, "source_ids": {"type":"array","items":{"type":"integer"}, "description":"ids of the news items that support the summary (max 3)"}}, "required": [...all six...], "type": "object"}
+```
+
+**Retry message** (only when a validator fails):
+
+```text
+That response has a problem: {validator message} Return corrected JSON.
+```
+
+---
+
+## 4. Agent 2: Monthly Recap Agent
+
+**File:** `retire/recap.py` · **Runs:** once a month, on the 1st at 08:00 ET, for the previous month.
+
+### 4.1 What reasoning it does
+
+Gemma does no math. It **chooses what to emphasize and how to say it**:
+- Which of the eight holdings are worth mentioning.
+- How the month compares with the market.
+- What about the portfolio's shape is worth noticing, such as concentration or positions far below cost.
+- A few neutral "worth watching" items.
+
+This is summarizing and editorial judgment over a fact sheet.
+
+### 4.2 How it does it
+
+1. **Code computes everything** (`portfolio.recap_stats`):
+   - Start and end values
+   - Month and year-to-date returns for each holding and for the portfolio
+   - SPY and QQQ benchmarks
+   - Per-account totals
+   - Gain or loss against cost
+   - Portfolio weights and top-two concentration
+   - That month's alerts from the alert log
+2. **Code formats the facts block** (`facts_text`), using the same formatting functions (`fmt.py`) as the email template. The model therefore sees `+18.1%` exactly as the reader will.
+3. **Gemma writes** `{paragraphs[], watch_items[]}`.
+4. **Number check** (`_number_check`):
+   - Every number in the narrative is extracted and compared with the numbers in the facts block.
+   - Any number not in the facts is rejected with a retry message listing the offending numbers.
+   - Small integers (days, counts) and years are allowed.
+5. **The subject line is built by code**, not the model: `"{Month} recap: portfolio {pct} vs S&P 500 {pct}"`.
+6. If the narrative fails twice, the email goes out with the stat cards and holdings table, plus a note that the written summary wasn't available.
+
+### 4.3 Exact prompts sent to Gemma
+
+**System prompt** (verbatim from `recap.py`):
+
+```text
+You write a short monthly letter to a couple about their retirement portfolio. They are smart but not finance professionals, and they do not want to log in to their broker.
+
+Write 2-3 short paragraphs (under 250 words total):
+1. How the month went overall and versus the market benchmarks.
+2. What drove it: the biggest winners and losers, and any news alerts that happened during the month.
+3. Something worth noticing about the portfolio's shape (for example concentration, or positions far from cost).
+
+Then 0-3 "watch items": factual, short things to keep an eye on.
+
+Hard rules:
+- Use ONLY numbers that appear in the FACTS, written exactly as shown. Do not calculate new numbers.
+- Describe; never recommend buying, selling, or rebalancing. You are not a financial advisor.
+- Calm, warm, and direct. No hype, no jargon, no emojis.
+```
+
+**User message:** `FACTS:\n{facts block}`, plus the schema text for `Narrative`. A real example is in §7.3.
+
+---
+
+## 5. Shared LLM layer (`retire/llm.py`)
+
+One function, `structured(llm_cfg, system, user, schema, check)`, handles every Gemma call.
+
+| Choice | Reason |
+|---|---|
+| **OpenAI-compatible API** (`/v1/chat/completions`) | Ollama, LM Studio and `mlx_lm.server` all offer it. Switching backends is a one-line change to `base_url`. |
+| **Ollama + `gemma4:12b-mlx`** | Apple's MLX framework runs fastest on Apple Silicon. At 7.7 GB, the 12B model leaves plenty of the M5's 24 GB free. It passed the benchmark 3/3. |
+| **Native JSON schema first, then schema-in-prompt** | Ollama's MLX engine currently returns `501 structured output is unavailable`. The client detects this once and switches to putting the schema in the prompt. Pydantic validation still enforces the schema either way. |
+| **`reasoning_effort: none`** | Gemma 4 "thinks" by default. That used up the whole output budget (the response came back empty) and took 40–110s. With thinking off, triage takes about 5s, with the same answer on the benchmark. |
+| **`max_tokens: 1200`** | Caps runaway generation, which caused a real hang during testing |
+| **`max_retries=0` on the SDK** | The SDK's blind retries turned a 180s timeout into 9+ minutes. Retries now happen in our loop, **with feedback about what was wrong**. |
+| **temperature 0.2** | Consistent output from run to run |
+| **2 attempts, then an optional `fallback_model`** | Currently `null`. If all attempts fail, `LLMError` is raised and the caller falls back to a numbers-only email. |
+
+---
+
+## 6. The deterministic parts, briefly
+
+### 6.1 Swing detector (`retire/detector.py`)
+
+The question is: "Did this stock move a lot for reasons *other than* its sector moving?"
+
+```
+r_s, r_b    = today's stock and sector-ETF returns
+beta        = cov(r_s, r_b) / var(r_b)                    over the last 250 trading days
+abnormal    = r_s − beta · r_b                            the part the sector doesn't explain
+sigma       = std(abnormal) over the last 60 days         how much this stock normally wanders on its own
+z           = abnormal / sigma
+
+flag  ⇔  |z| ≥ 2.5  AND  |r_s| ≥ 4%
+```
+
+- **Sector ETFs instead of SPY:**
+  - IGV (software) for ADBE, CRM, ORCL, TEAM and FIG
+  - XLC for META
+  - XRT for TGT
+  - XLB for AMRZ
+
+  A software-wide selloff is a "macro" move for your holdings even when SPY is flat.
+- **Two conditions together:** the z-score catches moves that are unusual *for this stock*, and the 4% floor ignores moves that are unusual but too small to matter.
+- **Deduplication:** a ticker alerts once per day. It can alert again the same day only if the move grows by 5 more points in the same direction.
+
+**Known limitation:** when a big member of the ETF drives the ETF itself (CRM is a large IGV holding), part of its own move gets counted as "sector". The detector then *understates* the abnormal move. That is the safe direction to be wrong in.
+
+### 6.2 Scheduling (`retire tick`)
+
+`launchd` runs `tick` every 15 minutes. `tick` works out what's due from the run log:
+- **Swing checks** at 10:30, 13:00 and 16:15 ET on weekdays. A missed check runs if the Mac wakes within 4 hours of its slot. If the market is closed that day, the run is recorded as `market_closed`.
+- **The recap** runs once the 1st at 08:00 ET has passed and the previous month's recap hasn't been sent. It catches up after sleep.
+- **Errors** go into the run log. A "needs attention" email is sent at most once per day, and the next tick retries.
+
+### 6.3 Data (`retire/market.py`)
+
+- Prices come from `yfinance` with adjusted closes and roughly 15-minute delay. A missing symbol is retried alone, then fetched from Stooq, then read from the SQLite cache.
+- Every fetched price is cached, which also gives the system its price history.
+
+---
+
+## 7. End-to-end example (real run)
+
+This replays **Salesforce (CRM) on 2026-08-27** through the real code: real prices, real Google News results for that window, real Gemma output. The only differences from a live 16:15 run are:
+1. News was fetched with a date window (`after:2026-08-25 before:2026-08-29`) instead of `when:3d`.
+2. The email was written to a file, not sent.
+
+### 7.1 Step 1: `tick` → swing check
+
+At 16:15 ET, `launchd` fires `tick`. The slot `2026-08-27T16:15` isn't in the run log, so `run_check()` starts.
+
+### 7.2 Step 2: prices → detector
+
+| | 2026-08-26 | 2026-08-27 | Return |
+|---|---|---|---|
+| CRM | $205.26 | $251.61 | **+22.58%** |
+| IGV (software ETF) | $102.39 | $110.32 | +7.74% |
+
+The detector computes:
+
+```
+beta      = 1.03                       (250-day regression of CRM on IGV)
+abnormal  = 22.58% − 1.03 × 7.74%  =  +14.58%
+sigma     = ~2.05%                     (60-day std of CRM's residual returns)
+z         = 14.58 / 2.05           =  7.12
+flag      = |7.12| ≥ 2.5 ✓  and  |22.58%| ≥ 4% ✓   →  FLAGGED
+```
+
+This case shows why the sector adjustment matters. **All of software rallied +7.7% that day**, which by itself would be a large "macro" move. CRM rose three times as much, and the detector isolated the +14.6% that belongs to Salesforce.
+
+No earlier CRM alert exists for that day, so the move goes to triage.
+
+### 7.3 Step 3: news gathering
+
+`news.gather("CRM", "Salesforce", …)` returned 12 deduplicated headlines. Finnhub and EDGAR are unconfigured, so they were skipped:
+
+```text
+[0]  The Motley Fool   Salesforce Shares Surge 23%. This Is Why the Stock Looks Like It Has a Lot More Upside Ahead.
+[1]  CNBC              Op-ed: Salesforce just revealed the next battleground in AI — and it's not the models
+[2]  Moomoo            $CRM Stock Rose 22% This Week. Here's What We See in Our Data.
+[3]  Quiver Quant.     $CRM stock rose 22% this week. Here's what we see in our data.
+[4]  Yahoo Finance     Salesforce (CRM) Stock Soars on Q2 Earnings: Is It Too Late to Buy?
+[5]  Yahoo Finance     Can Salesforce (CRM) Still Look Reasonable After AI Driven Gains?
+[6]  Yahoo Finance     Salesforce shares post strongest one-day gain since 2020 after quarterly results
+[7]  CNBC              Marc Benioff is getting his mojo back as Salesforce's AI strength quiets skeptics
+[8]  Yahoo Finance     Jim Cramer Explained Why Salesforce Inc. (NYSE:CRM)'s Shares Rose Ahead Of Earnings
+[9]  Seeking Alpha     Why Salesforce's Alliance With Anthropic Changes Everything (NYSE:CRM)
+[10] Yahoo Finance     Salesforce Just Jumped 23%. Did the "SaaSpocalypse" Trade Finally Break?
+[11] Yahoo Finance     Salesforce Q2 Earnings Call Focuses on AI-Led Reacceleration
+```
+
+This is realistic noise: opinion pieces, near-duplicates ([2] and [3]), and commentary mixed in with the actual cause.
+
+### 7.4 Step 4: the exact user message sent to Gemma
+
+```text
+Company: Salesforce (CRM)
+Today the stock is up 22.6%. Its sector benchmark IGV moved +7.7%, so roughly +14.6% of the move is not explained by the sector (7.1x its typical daily variation).
+
+Recent items:
+[0] (headline, The Motley Fool, 2026-08-29T07:00) Salesforce Shares Surge 23%. This Is Why the Stock Looks Like It Has a Lot More Upside Ahead. - The Motley Fool
+[1] (headline, CNBC, 2026-08-29T07:00) Op-ed: Salesforce just revealed the next battleground in AI — and it's not the models - CNBC
+[2] (headline, Moomoo, 2026-08-29T07:00) $CRM Stock Rose 22% This Week. Here's What We See in Our Data. - Moomoo
+[3] (headline, Quiver Quantitative, 2026-08-29T07:00) $CRM stock rose 22% this week. Here's what we see in our data. - Quiver Quantitative
+[4] (headline, finance.yahoo.com, 2026-08-28T07:00) Salesforce (CRM) Stock Soars on Q2 Earnings: Is It Too Late to Buy? - finance.yahoo.com
+[5] (headline, finance.yahoo.com, 2026-08-28T07:00) Can Salesforce (CRM) Still Look Reasonable After AI Driven Gains? - finance.yahoo.com
+[6] (headline, finance.yahoo.com, 2026-08-28T07:00) Salesforce shares post strongest one-day gain since 2020 after quarterly results - finance.yahoo.com
+[7] (headline, CNBC, 2026-08-28T07:00) Marc Benioff is getting his mojo back as Salesforce's AI strength quiets skeptics - CNBC
+[8] (headline, finance.yahoo.com, 2026-08-28T07:00) Jim Cramer Explained Why Salesforce Inc. (NYSE:CRM)'s Shares Rose Ahead Of Earnings - finance.yahoo.com
+[9] (headline, Seeking Alpha, 2026-08-28T07:00) Why Salesforce's Alliance With Anthropic Changes Everything (NYSE:CRM) - Seeking Alpha
+[10] (headline, finance.yahoo.com, 2026-08-28T07:00) Salesforce Just Jumped 23%. Did the "SaaSpocalypse" Trade Finally Break? - finance.yahoo.com
+[11] (headline, finance.yahoo.com, 2026-08-28T07:00) Salesforce Q2 Earnings Call Focuses on AI-Led Reacceleration - finance.yahoo.com
+
+Respond with ONLY a JSON object (no prose, no code fences) matching this JSON Schema:
+{ ...Triage schema from §3.4... }
+```
+
+The system prompt from §3.4 was sent with it.
+
+### 7.5 Step 5: Gemma's response (first attempt, 12.4s)
+
+The first request tried native structured output, received `501` from the MLX engine, and switched to schema-in-prompt. That switch doesn't count as an attempt.
+
+```json
+{
+  "catalyst_type": "earnings",
+  "company_specific": true,
+  "confidence": "high",
+  "headline": "Salesforce Shares Rise Following Quarterly Earnings Report",
+  "summary": "The company released its second-quarter financial results, which included a focus on growth driven by artificial intelligence. The report appears to have addressed investor concerns regarding the company's growth trajectory.",
+  "source_ids": [4, 6, 11]
+}
+```
+
+**What the reasoning got right:**
+- It skipped the opinion pieces, the "rose this week" data posts and the Cramer "ahead of earnings" item, and cited the three headlines that name the cause.
+- It classified the move as `earnings` rather than `product` or `other`, despite AI being in most headlines. AI was the *theme* of the results, not the catalyst.
+- It included no figures, even though "23%" and "22%" appear throughout the items.
+- It gave no investment advice, although item [4] literally asks "Is It Too Late to Buy?".
+
+### 7.6 Step 6: validation and decision
+
+| Check | Result |
+|---|---|
+| Pydantic schema (types, enums, required fields) | ✓ |
+| `source_ids` [4, 6, 11] all within 0..11 | ✓ |
+| No figures in headline/summary | ✓ |
+| No `[n]` markers in summary | ✓ |
+| `earnings` ⇒ `company_specific=true` | ✓ |
+| At least one source cited | ✓ |
+| Suppress? (`macro_or_sector` + not company-specific + medium/high confidence) | **No → send** |
+
+Code then maps `source_ids` to the stored items, including their real URLs. No URL ever passes through the model.
+
+### 7.7 Step 7: email assembly (code)
+
+`portfolio.snapshot()` as of that close:
+- CRM position: 40 shares, **+$1,854 today**, worth **$10,064**, 7.6% of the portfolio.
+- Whole portfolio: **$132,845**, +$6,430 on the day.
+
+The email sent to both of you:
+
+```text
+Subject: CRM +22.6% today: Salesforce Shares Rise Following Quarterly Earnings Report
+
+BIG MOVE · 2026-08-27
+Salesforce (CRM) +22.6%: Salesforce Shares Rise Following Quarterly Earnings Report
+
+┌ CRM today ────┐ ┌ Sector (IGV) ────┐ ┌ Your position today ───────────┐
+│ +22.6%        │ │ +7.7%            │ │ +$1,854                        │
+│ $251.61       │ │ 7.1× a typical day│ │ worth $10,064 (8% of total)    │
+└───────────────┘ └──────────────────┘ └────────────────────────────────┘
+
+The company released its second-quarter financial results, which included a focus on growth
+driven by artificial intelligence. The report appears to have addressed investor concerns
+regarding the company's growth trajectory.
+Likely cause: earnings · company-specific · high confidence
+
+SOURCES
+  Salesforce (CRM) Stock Soars on Q2 Earnings: Is It Too Late to Buy?        finance.yahoo.com
+  Salesforce shares post strongest one-day gain since 2020 after quarterly results  finance.yahoo.com
+  Salesforce Q2 Earnings Call Focuses on AI-Led Reacceleration               finance.yahoo.com
+
+Portfolio today: $132,845 (+$6,430).
+```
+
+Every figure above comes from code. Everything Gemma produced is the headline, the summary, the three labels, and the choice of sources.
+
+### 7.8 Step 8: logging
+
+- `alerts` gets a row: date, ticker, +22.58, +14.58, z 7.12, `sent=1`, and the triage JSON.
+- `runs` records `check / 2026-08-27T16:15 / ok`.
+- If CRM kept rising at the next check, it would not alert again unless it passed +27.6%, i.e. 5 more points.
+
+### 7.9 Step 9: month end → recap
+
+At 08:00 ET on September 1, `tick` sees the `2026-08` recap is missing and runs `run_recap(2026, 8)`.
+
+**Facts block sent to Gemma** (real output; `FACTS:` prefix plus the `Narrative` schema):
+
+```text
+Month: August 2026 (through 2026-08-31)
+Portfolio value: $110,724 -> $130,754 (+$20,030, +18.1% for the month)
+Portfolio year to date: -0.6%
+Total gain/loss vs. what was paid: -$8,612 (-6.2%)
+Benchmark SPY: +2.7% for the month, +13.1% year to date
+Benchmark QQQ: +4.2% for the month, +17.0% year to date
+Owner A's account: $65,377 (+18.1% for the month)
+Owner B's account: $65,377 (+18.1% for the month)
+Largest two positions (TGT and META) are 42% of the portfolio
+Holdings (sorted best to worst this month):
+- Atlassian (TEAM): +92.2% month, +19.8% YTD, 15% of portfolio, +26.0% vs. cost
+- Salesforce (CRM): +40.0% month, -2.3% YTD, 8% of portfolio, -5.0% vs. cost
+- Adobe (ADBE): +16.9% month, -16.3% YTD, 4% of portfolio, -20.3% vs. cost
+- Oracle (ORCL): +14.8% month, -22.8% YTD, 11% of portfolio, -23.0% vs. cost
+- Figma (FIG): +13.0% month, -26.4% YTD, 13% of portfolio, -44.6% vs. cost
+- Target (TGT): +12.2% month, +69.1% YTD, 25% of portfolio, +57.2% vs. cost
+- Meta Platforms (META): +2.8% month, -13.1% YTD, 17% of portfolio, -14.2% vs. cost
+- Amrize (AMRZ): -10.4% month, -18.2% YTD, 7% of portfolio, -8.2% vs. cost
+News alerts during the month: none
+```
+
+(The monitor wasn't running in August, so the alert log is empty. In steady state, the CRM alert from §7.7 would appear here as `- 2026-08-27 CRM +22.6%: Salesforce Shares Rise Following Quarterly Earnings Report`. The detector would also have flagged TEAM +35.3% and AMRZ −8.9% on 2026-08-07.)
+
+**Gemma's response** (first attempt; passed the number check):
+
+```json
+{
+  "paragraphs": [
+    "Your portfolio saw significant growth in August 2026, increasing from $110,724 to $130,754, which represents a +18.1% return for the month. This performance outpaced both the SPY benchmark of +2.7% and the QQQ benchmark of +4.2% during the same period.",
+    "The primary drivers of this growth were Atlassian (TEAM) at +92.2% and Salesforce (CRM) at +40.0% for the month. While most positions trended upward, Amrize (AMRZ) was the exception with a -10.4% return. There were no news alerts to report during this period.",
+    "The portfolio remains concentrated in its largest holdings, as Target (TGT) and Meta Platforms (META) together make up 42% of the total portfolio. Additionally, Target (TGT) remains significantly up at +57.2% vs. cost, while Figma (FIG) is currently -44.6% vs. cost."
+  ],
+  "watch_items": [
+    "The portfolio's -0.6% year to date performance compared to the QQQ's +17.0% year to date.",
+    "The -23.0% vs. cost position of Oracle (ORCL)."
+  ]
+}
+```
+
+**Number check:**
+- Every number in the narrative (110724, 130754, 18.1, 2.7, 4.2, 92.2, 40.0, 10.4, 42, 57.2, 44.6, 0.6, 17.0, 23.0) appears in the facts.
+- "2026" is allowed as a year. ✓
+
+**Subject (from code):** `August recap: portfolio +18.1% vs S&P 500 +2.7%`. The email adds stat cards (total value, YTD vs S&P, gain/loss vs cost), the narrative, the watch items, a holdings table with benchmark rows, per-account totals and the alert count.
+
+---
+
+## 8. Failure modes and what happens
+
+| Failure | Behavior |
+|---|---|
+| Ollama not running / model missing | `LLMError`. The alert goes out with numbers and the five newest headlines, and the recap goes out with tables only. |
+| Model returns invalid JSON or breaks a rule | One corrective retry with the specific error, then the degraded email as above |
+| Backend lacks structured output | Detected once per call; switches to schema-in-prompt |
+| Model rambles or thinks forever | `max_tokens` cap plus a 180s timeout, with no silent SDK retries |
+| Yahoo drops a symbol | Retry alone → Stooq → SQLite cache. If all fail, the job errors and sends a failure email. |
+| News source down | That source is skipped. Triage runs on whatever's left, or returns `no_clear_news`. |
+| Market holiday | The check is recorded as `market_closed`; no email |
+| Mac asleep | `tick` catches up: checks within 4 hours of their slot, recaps any time after the due date |
+| Any unhandled exception | Logged, recorded as `error`, at most one "needs attention" email per day, retried next tick |
+| SMTP not configured | Emails are written to `out/` (dry run) |
+| Email server times out or drops the connection | The send is retried twice (after 10s and 30s). If it still fails, the email goes to an `outbox` table and is resent on every tick, marked "(Delayed from …)", for up to 7 days. The alert is still logged, so no duplicate is sent, and a "needs attention" email says it was queued. |
+| One holding's check fails | The other holdings are still checked. The run is recorded as `partial`, so the slot is retried on the next tick. |
+
+## 9. Known limitations and next steps
+
+1. **No stored holdings history.** Recaps assume today's positions were held all period, so a trade changes the recorded history after the fact. **Next:** a daily snapshot table written after the 16:15 check.
+2. **News timing on intraday checks.** Google News RSS dates are coarse, and a 10:30 check may run before the explanatory articles are published. SEC filings (which need `SEC_CONTACT`) and Finnhub (which needs a free key) close most of this gap.
+3. **Large ETF members.** As §6.1 notes, when the stock is a big part of its own benchmark ETF, the abnormal move is understated. That is the safe direction.
+4. **Single local model, no fallback.** Consider adding `gemma4:12b` (standard backend, supports native structured output) as `fallback_model` if MLX output ever proves unreliable.
+5. **Evaluation set.** The 22 historically flagged days from the backtest could become a regression set for prompt and model changes.
+
+---
+
+## 10. Architecture diagrams
+
+These are Mermaid diagrams. They render on GitHub, in VS Code (with the Mermaid extension) and in Obsidian.
+
+### 10.1 System overview
+
+```mermaid
+flowchart TB
+    subgraph Mac["Owner's Mac (Apple M5, 24 GB)"]
+        LD["launchd<br/>every 15 min"] --> TICK["retire tick<br/>(what's due?)"]
+
+        TICK -->|"10:30 / 13:00 / 16:15 ET"| CHECK["run_check()"]
+        TICK -->|"1st, 08:00 ET"| RECAP["run_recap()"]
+
+        subgraph Det["Deterministic pipeline (code)"]
+            MKT["market.py<br/>prices"]
+            DET["detector.py<br/>beta · abnormal · z"]
+            PF["portfolio.py<br/>values · returns · weights"]
+            NEWS["news.py<br/>gather + dedupe"]
+            NOTIFY["notify.py<br/>Jinja2 → SMTP"]
+        end
+
+        subgraph Agents["LLM agents (Gemma)"]
+            TRI["News Triage Agent<br/>triage.py"]
+            REC["Recap Agent<br/>recap.py"]
+            LLM["llm.structured()<br/>schema · validate · retry"]
+        end
+
+        OLLAMA[("Ollama<br/>gemma4:12b-mlx")]
+        DB[("SQLite<br/>prices · alerts · runs")]
+        YAML[/"portfolio.yaml<br/>config.yaml"/]
+
+        CHECK --> MKT --> DET
+        DET -->|flagged| NEWS --> TRI
+        CHECK --> PF
+        RECAP --> MKT
+        RECAP --> PF --> REC
+        TRI --> LLM
+        REC --> LLM
+        LLM <--> OLLAMA
+        TRI --> NOTIFY
+        REC --> NOTIFY
+        MKT <--> DB
+        CHECK --> DB
+        YAML --> PF
+    end
+
+    YF["Yahoo Finance<br/>(Stooq backup)"] --> MKT
+    SEC["SEC EDGAR"] --> NEWS
+    FH["Finnhub"] --> NEWS
+    GN["Google News RSS"] --> NEWS
+    NOTIFY -->|"Gmail SMTP"| INBOX["Owner A + Owner B"]
+```
+
+### 10.2 Swing check sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant L as launchd
+    participant T as tick
+    participant M as market.py
+    participant D as detector.py
+    participant N as news.py
+    participant G as Gemma (Ollama)
+    participant V as validators
+    participant E as notify.py
+    participant DB as SQLite
+
+    L->>T: every 15 min
+    T->>DB: slot 16:15 done today?
+    DB-->>T: no
+    T->>M: fetch_closes(holdings + sector ETFs + SPY/QQQ)
+    M-->>T: daily closes (today = delayed intraday)
+    loop each holding
+        T->>D: analyze(ticker, sector ETF)
+        D-->>T: raw, beta, abnormal, z, flagged
+    end
+    Note over T: CRM flagged: z 7.12, +22.6%
+    T->>DB: already alerted CRM today?
+    DB-->>T: no
+    T->>N: gather(CRM, Salesforce, 3 days)
+    N-->>T: 12 numbered items
+    T->>G: system + move + items (+ schema)
+    G-->>T: 501 structured output unavailable
+    T->>G: retry with schema-in-prompt
+    G-->>T: JSON {earnings, company_specific, high, ...}
+    T->>V: schema + 6 rules
+    alt a rule fails
+        V-->>T: problem text
+        T->>G: "That response has a problem: ..."
+        G-->>T: corrected JSON
+    end
+    V-->>T: ok
+    T->>E: render alert (numbers from code, prose from Gemma)
+    E-->>T: emailed both
+    T->>DB: save alert + run(ok)
+```
+
+### 10.3 Monthly recap sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant T as tick
+    participant M as market.py
+    participant P as portfolio.py
+    participant DB as SQLite
+    participant R as recap.py
+    participant G as Gemma
+    participant E as notify.py
+
+    T->>DB: recap 2026-08 done?
+    DB-->>T: no (and it's past 1st 08:00)
+    T->>M: fetch_closes()
+    T->>P: recap_stats(2026, 8)
+    P-->>T: values, returns, benchmarks, weights
+    T->>DB: alerts in August
+    T->>R: facts_text(stats, alerts)
+    R->>G: system + FACTS (+ schema)
+    G-->>R: {paragraphs, watch_items}
+    R->>R: every number in narrative ∈ numbers in FACTS?
+    alt invented number
+        R->>G: "these numbers are not in the FACTS: ..."
+        G-->>R: corrected narrative
+    end
+    R-->>T: narrative (or None → tables-only email)
+    T->>E: render recap + subject from code
+    E-->>T: emailed both
+    T->>DB: run(recap, 2026-08, ok)
+```
+
+### 10.4 LLM call: validation, retry and fallback
+
+```mermaid
+stateDiagram-v2
+    [*] --> Native: attempt 1 (response_format json_schema)
+    Native --> PromptJSON: 501 structured output unavailable (no attempt used)
+    Native --> Validate: response
+    PromptJSON --> Validate: response
+    Validate --> Success: schema OK and check() returns None
+    Validate --> Retry: invalid JSON or rule failed
+    Retry --> Validate: attempt 2 with feedback message
+    Retry --> Fallback: attempts exhausted
+    Fallback --> Validate: fallback_model (if configured)
+    Fallback --> Degraded: none configured or it failed too
+    Success --> [*]: result + metadata
+    Degraded --> [*]: LLMError → numbers-only email
+```
+
+### 10.5 Scheduler decision (`tick`)
+
+```mermaid
+flowchart TD
+    A([launchd fires tick]) --> B{Weekday?}
+    B -- no --> R
+    B -- yes --> C{Any check slot<br/>≤ now ≤ slot+4h<br/>not yet done?}
+    C -- no --> R
+    C -- yes --> D[run_check once<br/>for all due slots]
+    D --> E{Last price bar<br/>= today?}
+    E -- no --> F[record market_closed]
+    E -- yes --> G[detect → triage → email]
+    G --> H[record ok]
+    D -. exception .-> X[record error<br/>failure email ≤1/day]
+    F --> R
+    H --> R
+    X --> R
+    R{Previous month's recap<br/>not done AND<br/>day ≥ 1 AND time ≥ 08:00?}
+    R -- yes --> S[run_recap] --> Z([done])
+    R -- no --> Z
+```
+
+### 10.6 Data model
+
+```mermaid
+erDiagram
+    PORTFOLIO_YAML ||--o{ POSITION : defines
+    POSITION {
+        string account
+        string owner
+        string ticker
+        float qty
+        float cost_basis
+    }
+    PRICES {
+        string symbol PK
+        string date PK
+        float close
+    }
+    ALERTS {
+        int id PK
+        string date
+        string ticker
+        float raw_pct
+        float abnormal_pct
+        float z
+        int sent
+        json triage
+    }
+    RUNS {
+        int id PK
+        string kind
+        string slot
+        string status
+        string detail
+    }
+    POSITION }o--|| PRICES : "valued by"
+    ALERTS }o--|| PRICES : "detected from"
+    RUNS ||--o{ ALERTS : "produces"
+```

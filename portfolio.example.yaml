@@ -1,0 +1,22 @@
+# Example holdings. Copy to portfolio.yaml (git-ignored) and put in your real positions.
+# After any trade: update portfolio.yaml and run
+#   .venv/bin/python -m retire status   (to confirm the numbers)
+#
+# cost_basis is the TOTAL cost for the position, not per share. Numbers below are made up.
+# Every ticker also needs an entry under `securities` in config.yaml.
+
+accounts:
+  owner_a:
+    owner: Owner A
+    cash: 0.00          # cash & money market balance
+    positions:
+      ADBE: { qty: 10,  cost_basis: 3500.00 }
+      META: { qty: 15,  cost_basis: 9000.00 }
+      TGT:  { qty: 50,  cost_basis: 5000.00 }
+
+  owner_b:
+    owner: Owner B
+    cash: 0.00
+    positions:
+      CRM:  { qty: 20,  cost_basis: 5000.00 }
+      ORCL: { qty: 30,  cost_basis: 6000.00 }

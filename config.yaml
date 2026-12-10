@@ -1,0 +1,61 @@
+# Retirement monitor configuration. Secrets live in .env, not here.
+
+llm:
+  # Any OpenAI-compatible endpoint works: Ollama (11434), LM Studio (1234), mlx_lm.server (8080).
+  base_url: http://localhost:11434/v1
+  model: gemma4:12b-mlx
+  fallback_model: null           # optional second local model; if all fail, a numbers-only email still goes out
+  temperature: 0.2
+  timeout_seconds: 180
+  max_tokens: 1200               # caps runaway generations
+  reasoning_effort: none         # none | low | medium | high. Thinking must fit in max_tokens.
+
+# Each holding is compared against its sector ETF so broad sector/macro moves
+# don't trigger alerts. Names are used for news searches.
+securities:
+  ADBE: { name: Adobe,                benchmark: IGV }
+  AMRZ: { name: Amrize,               benchmark: XLB }
+  CRM:  { name: Salesforce,           benchmark: IGV }
+  FIG:  { name: Figma,                benchmark: IGV }
+  META: { name: Meta Platforms,       benchmark: XLC }
+  ORCL: { name: Oracle,               benchmark: IGV }
+  TEAM: { name: Atlassian,            benchmark: IGV }
+  TGT:  { name: Target,               benchmark: XRT }
+
+market_benchmarks: [SPY, QQQ]    # shown in recaps for context
+
+detector:
+  z_threshold: 2.5               # abnormal move vs. the stock's own typical residual volatility
+  min_abs_move_pct: 4.0          # AND the raw move must be at least this big
+  beta_lookback_days: 250
+  vol_lookback_days: 60
+  realert_extra_pct: 5.0         # alert again same day only if the move grows by this much more
+
+triage:
+  news_lookback_days: 3
+  max_headlines: 12
+  # Suppress the alert if the model is confident the move is sector/macro, not company news.
+  suppress_macro_with_confidence: [high, medium]
+
+schedule:
+  timezone: America/New_York
+  check_times: ["10:30", "13:00", "16:15"]   # trading days, Eastern
+  recap_day: 1                                # recap for the previous month, sent on/after this day
+  recap_time: "08:00"
+
+# SELL/HOLD calls from outside models on each big-move alert (retire decide / retire backtest).
+# These send the ticker, the move, news headlines and position size to the providers.
+# Keys in .env: ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY.
+decisions:
+  enabled: true                  # ask the models (below, live ones) on each live alert and log their calls
+  in_email: true                 # true = ask before the email and show each model's call in it
+  timeout_seconds: 90            # per model; the email waits at most this long
+  models:
+    opus:        { provider: anthropic,            model: claude-opus-5-5, effort: high }
+    gemini_neon: { provider: gemini,               model: gemini-4-neon }
+    jev:         { provider: openrouter_decisions, model: typesafe/jev-1.14 }
+    # Prompt v2 (base rates, market backdrop, neutral framing, two probabilities). live: false = only
+    # asked when named, e.g. `retire decide --models opus_v2 jev_v2`.
+    opus_v2:        { provider: anthropic,            model: claude-opus-5-5, effort: high, prompt: v2, live: false }
+    gemini_neon_v2: { provider: gemini,               model: gemini-4-neon, prompt: v2, live: false }
+    jev_v2:         { provider: openrouter_decisions, model: typesafe/jev-1.14, prompt: v2, live: false }

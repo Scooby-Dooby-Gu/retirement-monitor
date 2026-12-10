@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.env
+data/
+out/
+*.png
+.backup/
+
+# personal: real holdings and the generated launchd job (contains your home path)
+portfolio.yaml
+launchd/

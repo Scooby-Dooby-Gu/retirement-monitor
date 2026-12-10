@@ -1,0 +1,60 @@
+import numpy as np
+import pandas as pd
+
+from retire import detector, fmt, recap, triage
+from retire.news import Item
+
+
+def _closes(stock_last: float, bench_last: float, n: int = 300, seed: int = 0) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    b = rng.normal(0, 0.01, n)
+    s = 1.2 * b + rng.normal(0, 0.01, n)  # beta 1.2, 1% idiosyncratic vol
+    b[-1], s[-1] = bench_last, stock_last
+    idx = pd.bdate_range("2025-01-01", periods=n)
+    return pd.DataFrame({"XYZ": 100 * np.cumprod(1 + s), "BEN": 100 * np.cumprod(1 + b)}, index=idx)
+
+
+def _analyze(df):
+    return detector.analyze(df, "XYZ", "BEN", z_threshold=2.5, min_abs_move_pct=4.0)
+
+
+def test_company_specific_drop_is_flagged():
+    m = _analyze(_closes(-0.12, 0.0))
+    assert m.flagged and m.z < -2.5 and m.raw_pct < -11
+
+
+def test_sector_wide_drop_is_not_flagged():
+    m = _analyze(_closes(-0.06, -0.05))  # stock falls about as much as beta * sector
+    assert not m.flagged
+    assert abs(m.abnormal_pct) < 2
+
+
+def test_small_move_is_not_flagged_even_if_unusual():
+    m = _analyze(_closes(-0.035, 0.0))  # big z for a calm stock, but under 4%
+    assert not m.flagged
+
+
+def test_triage_check_rejects_bad_output():
+    items = [Item("headline", "A", "X", "", "u")]
+    check = triage._check(items)
+    ok = triage.Triage(catalyst_type="earnings", company_specific=True, confidence="high",
+                       headline="Results beat", summary="Quarterly results beat expectations.", source_ids=[0])
+    assert check(ok) is None
+    assert "do not exist" in check(ok.model_copy(update={"source_ids": [5]}))
+    assert "must not contain" in check(ok.model_copy(update={"summary": "Revenue rose 12% to $3.1B."}))
+    assert "contradicts" in check(ok.model_copy(update={"catalyst_type": "macro_or_sector"}))
+
+
+def test_recap_number_guard():
+    facts = "Portfolio value: $120,000 -> $125,862 (+$5,862, +4.9% for the month)"
+    check = recap._number_check(facts)
+    good = recap.Narrative(paragraphs=["The portfolio rose +4.9% to $125,862 over 30 days."], watch_items=[])
+    bad = recap.Narrative(paragraphs=["The portfolio rose 5.3% this month."], watch_items=[])
+    assert check(good) is None
+    assert "5.3" in check(bad)
+
+
+def test_formatting():
+    assert fmt.pct(1.234) == "+1.2%"
+    assert fmt.signed_money(-1234.5) == "-$1,234"
+    assert fmt.numbers_in("$1,234 and +4.9%") == {"1234", "4.9"}
