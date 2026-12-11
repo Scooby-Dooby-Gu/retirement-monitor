@@ -80,6 +80,26 @@ def cmd_tick(settings, args) -> None:
         if due:
             _guarded(settings, "check", due, lambda: jobs.run_check(settings))
 
+        # Learning loop: once a trading day, after the last check.
+        learn_at = time.fromisoformat((settings.raw.get("learning") or {}).get("time", "16:45"))
+        slot = f"{now:%Y-%m-%d}"
+        with db.connect() as conn:
+            learn_done = db.run_done(conn, "learn", slot)
+        if (settings.raw.get("learning") or {}).get("enabled", True) and not learn_done and now.time() >= learn_at:
+            _guarded(settings, "learn", [slot], lambda: jobs.run_learn(settings))
+
+    # Weekly risk review: on the configured day and time, or the first tick after it in the same week.
+    wk = settings.raw.get("weekly_review") or {}
+    if wk.get("enabled", True):
+        day = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"].index(wk.get("day", "fri")[:3].lower())
+        at = time.fromisoformat(wk.get("time", "17:00"))
+        iso = now.isocalendar()
+        slot = f"{iso.year}-W{iso.week:02d}"
+        with db.connect() as conn:
+            wk_done = db.run_done(conn, "weekly", slot)
+        if not wk_done and (now.weekday() > day or (now.weekday() == day and now.time() >= at)):
+            _guarded(settings, "weekly", [slot], lambda: jobs.run_weekly(settings))
+
     y, m = jobs.previous_month(now.date())
     recap_slot = f"{y}-{m:02d}"
     recap_at = time.fromisoformat(sched["recap_time"])
@@ -299,6 +319,114 @@ def _print_backtest(backtest, rows, horizons, args, rel) -> None:
                   f"{fmt.signed_money(s['value_added_usd']):>12} {s['brier']:6.3f}")
 
 
+def cmd_usage(settings, args) -> None:
+    """Opus API usage and cost: totals, by purpose, by month."""
+    from . import usage
+
+    added = usage.sync_decisions()
+    if added:
+        print(f"(added {added} earlier Opus decision{'s' if added != 1 else ''} from their saved responses)\n")
+    t = usage.totals(days=args.days, month=args.month)
+    window = f"{args.month}" if args.month else (f"last {args.days} days" if args.days else "all time")
+    print(f"Opus API usage, {window}: {t['calls']} calls, ${t['cost_usd']:,.2f}")
+    print(f"  tokens: {t['input_tokens']:,} input, {t['cache_write_tokens']:,} cache write, "
+          f"{t['cache_read_tokens']:,} cache read, {t['output_tokens']:,} output (incl. thinking)")
+    if t["by_purpose"]:
+        print(f"\n  {'purpose':10} {'calls':>5} {'tokens in':>10} {'out':>8} {'cost':>9}")
+        for k, v in sorted(t["by_purpose"].items()):
+            print(f"  {k:10} {v['calls']:5} {v['input_tokens']:10,} {v['output_tokens']:8,} {'$%.2f' % v['cost_usd']:>9}")
+    if t["agent_runs"]:
+        print(f"\n  {t['agent_runs']} Opus investigation{'s' if t['agent_runs'] != 1 else ''}, "
+              f"${t['by_purpose']['agent']['cost_usd'] / t['agent_runs']:.2f} each on average")
+    if not args.month and not args.days:
+        with db.connect() as conn:
+            months = conn.execute("SELECT substr(created_at, 1, 7) m, COUNT(*) n, SUM(cost_usd) c FROM api_usage"
+                                  " GROUP BY m ORDER BY m").fetchall()
+        if months:
+            print("\n  by month: " + ", ".join(f"{r['m']} ${r['c']:.2f} ({r['n']})" for r in months))
+    from . import escalate
+    c = escalate.cfg(settings)
+    print(f"\nMonth to date ${usage.month_to_date_usd():,.2f} of the ${c['monthly_budget_usd']:,.2f} monthly budget "
+          f"(config.yaml escalation.monthly_budget_usd). Prices: config.yaml anthropic_pricing.")
+
+
+def cmd_plans(settings, args) -> None:
+    """List Opus's proposed plans, or record your answer. Nothing is ever traded."""
+    from . import agent
+
+    words = list(args.words)
+    args.action = words.pop(0) if words and words[0] in ("list", "approve", "reject") else "list"
+    try:
+        args.id = int(words[0]) if words else None
+    except ValueError:
+        sys.exit(f"expected a plan number, got {words[0]!r}")
+    with db.connect() as conn:
+        if args.action in ("approve", "reject"):
+            if not args.id:
+                sys.exit("give a plan number, e.g. retire plans approve 3")
+            if db.get_plan(conn, args.id) is None:
+                sys.exit(f"no plan #{args.id}")
+            db.set_plan_status(conn, args.id, "approved" if args.action == "approve" else "rejected", args.note or "")
+            print(f"Plan #{args.id} {args.action}d. Nothing was traded; place any trades at the broker yourself.")
+            return
+        rows = [db.get_plan(conn, args.id)] if args.id else db.list_plans(conn, None if args.all else "pending")
+    rows = [r for r in rows if r is not None]
+    if not rows:
+        print(f"No plan #{args.id}." if args.id else "No pending plans." if not args.all else "No plans yet.")
+        return
+    for r in rows:
+        p = agent.plan_for_email(settings, r)
+        what = r["ticker"] or "portfolio"
+        print(f"#{r['id']} {r['created_at'][:10]} {what}: {p['decision']} (p lower {p['p_lower']:.2f}) "
+              f"[{r['status']}]  ${p.get('cost_usd', 0):.2f}")
+        print(f"    {p['plan']['summary']}")
+        for s in p["plan"]["steps"]:
+            sh = f" {s['shares']:g} shares" if s.get("shares") else ""
+            how = f" [{s['method']}: {s['method_rule']}]" if s.get("method_rule") else ""
+            print(f"    - {s['action']} {s['ticker']}{sh} ({s['account_name']}){how}: {s['why']}")
+        if args.id:
+            print(f"    Why: {p['reasoning']}\n    Revisit if: {p['plan']['revisit_if']}\n"
+                  f"    Escalated because: {'; '.join(p['reasons'])}\n    Lookups: {', '.join(p['tools_used'])}")
+
+
+def cmd_escalate(settings, args) -> None:
+    """Run the Opus investigation on logged alerts by hand (it costs money: see `retire usage`)."""
+    from . import escalate
+
+    closes = _closes_for(settings, args)
+    for alert_id in args.alert:
+        with db.connect() as conn:
+            a = db.get_alert(conn, alert_id)
+        if a is None:
+            print(f"#{alert_id}: no such alert")
+            continue
+        reasons = ["requested by hand"]
+        live = (closes.index[-1].strftime("%Y-%m-%d") == a["date"])
+        res = jobs.escalate_alert(settings, alert_id, reasons, closes, dry_run=args.dry_run,
+                                  mode="live" if live else "backfill", force=True)
+        print(f"#{alert_id} {a['date']} {a['ticker']} {a['raw_pct']:+.1f}%: {res}")
+
+
+def cmd_weekly(settings, args) -> None:
+    print(json.dumps(jobs.run_weekly(settings, dry_run=args.dry_run), indent=2, default=str))
+
+
+def cmd_learn(settings, args) -> None:
+    from . import learn
+
+    if not args.show:
+        print(json.dumps(jobs.run_learn(settings, closes=_closes_for(settings, args) if args.db else None), indent=2))
+    print(f"\n{'model':12} {'horizon':>7} {'calls':>5} {'right':>6}")
+    for r in learn.scoreboard():
+        print(f"{r['model']:12} {r['horizon']:6}d {r['n']:5} {r['hit_rate_pct']:5.0f}%")
+    with db.connect() as conn:
+        lessons = db.recent_lessons(conn, limit=args.lessons)
+    if lessons:
+        print("\nLatest lessons Opus wrote for itself:")
+        for x in lessons:
+            print(f"  {x['created_at'][:10]} {x['ticker']}: {x['text']}")
+
+
 def cmd_install_schedule(settings, args) -> None:
     DATA_DIR.mkdir(exist_ok=True)
     plist = {
@@ -368,14 +496,33 @@ def main(argv: list[str] | None = None) -> None:
     ev.add_argument("--out", default=str(DATA_DIR / "eval.db"))
     ev.add_argument("--start", default="2025-03-01")
     ev.add_argument("--limit", type=int, help="cap the number of cases (spread evenly over time)")
+    us = sub.add_parser("usage", help="Opus API usage and cost")
+    us.add_argument("--days", type=int, help="only the last N days")
+    us.add_argument("--month", help="YYYY-MM")
+    pl = sub.add_parser("plans", help="Opus's proposed plans; approve or reject them (nothing is traded)")
+    pl.add_argument("words", nargs="*", metavar="[approve|reject] [N]",
+                    help="nothing = pending plans; N = one plan in full; approve N / reject N = record your answer")
+    pl.add_argument("--all", action="store_true", help="include approved and rejected plans")
+    pl.add_argument("--note", help="why (saved with your answer)")
+    es = sub.add_parser("escalate", help="have Opus investigate logged alerts with its tools (costs money)")
+    es.add_argument("--alert", type=int, nargs="+", required=True)
+    es.add_argument("--dry-run", action="store_true", help="write the plan email to out/ instead of sending")
+    wr = sub.add_parser("weekly", help="run the weekly risk review now")
+    wr.add_argument("--dry-run", action="store_true")
+    ln = sub.add_parser("learn", help="score past calls at 5 and 20 days and write Opus's lessons")
+    ln.add_argument("--show", action="store_true", help="only print the scoreboard and lessons")
+    ln.add_argument("--lessons", type=int, default=10)
     i = sub.add_parser("install-schedule", help="write (and optionally load) the launchd job")
     i.add_argument("--load", action="store_true")
 
     args = p.parse_args(argv)
     _setup_logging(args.verbose)
     settings = load_settings()
+    from . import usage
+    usage.configure(settings.raw)
     if args.db:
         db.DB_PATH = Path(args.db).resolve()
     {"status": cmd_status, "check": cmd_check, "recap": cmd_recap, "tick": cmd_tick, "test-email": cmd_test_email,
      "bench": cmd_bench, "install-schedule": cmd_install_schedule, "prices": cmd_prices, "risk": cmd_risk,
-     "decide": cmd_decide, "backtest": cmd_backtest, "evalset": cmd_evalset}[args.cmd](settings, args)
+     "decide": cmd_decide, "backtest": cmd_backtest, "evalset": cmd_evalset, "usage": cmd_usage, "plans": cmd_plans,
+     "escalate": cmd_escalate, "weekly": cmd_weekly, "learn": cmd_learn}[args.cmd](settings, args)

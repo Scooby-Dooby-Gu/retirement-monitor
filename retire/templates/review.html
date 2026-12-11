@@ -1,0 +1,78 @@
+{% extends "base.html" %}
+{% macro color(x) %}{{ '#1a7f37' if x >= 0 else '#cf222e' }}{% endmacro %}
+{% block kicker %}Weekly risk review · {{ r.facts.as_of }}{% endblock %}
+{% block title %}{% if r.reasons %}A risk limit was crossed{% else %}Risk within your limits{% endif %}{% endblock %}
+{% block body %}
+{% set p = r.risk.portfolio %}{% set pp = r.prev.portfolio if r.prev else none %}
+<tr><td style="padding:12px 24px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="font-size:14px;">
+<tr>
+  <td style="padding:10px;background:#faf9f6;border-radius:8px;" width="33%">
+    <div style="color:#6b6760;font-size:12px;">Bad-day loss (1-day 95% VaR)</div>
+    <div style="font-size:20px;font-weight:650;">{{ '%.1f' % p.var_1d_pct }}%</div>
+    <div style="color:#6b6760;font-size:12px;">{{ p.var_1d_usd | money }}{% if pp %} · last week {{ '%.1f' % pp.var_1d_pct }}%{% endif %}</div>
+  </td>
+  <td width="8"></td>
+  <td style="padding:10px;background:#faf9f6;border-radius:8px;" width="33%">
+    <div style="color:#6b6760;font-size:12px;">Volatility (per year)</div>
+    <div style="font-size:20px;font-weight:650;">{{ '%.0f' % p.vol_ann }}%</div>
+    <div style="color:#6b6760;font-size:12px;">beta to S&amp;P 500 {{ '%.2f' % p.beta_spy }}</div>
+  </td>
+  <td width="8"></td>
+  <td style="padding:10px;background:#faf9f6;border-radius:8px;" width="33%">
+    <div style="color:#6b6760;font-size:12px;">Worst drop in a year</div>
+    <div style="font-size:20px;font-weight:650;color:#cf222e;">{{ '%.0f' % p.max_drawdown_pct }}%</div>
+    <div style="color:#6b6760;font-size:12px;">expected shortfall {{ '%.1f' % p.cvar_1d_pct }}%</div>
+  </td>
+</tr>
+</table>
+</td></tr>
+
+<tr><td style="padding:8px 24px;font-size:15px;line-height:1.6;">
+{% if note %}
+  <p style="margin:0 0 6px 0;">{{ note.summary }}</p>
+  {% if note.flags %}<ul style="margin:0;padding-left:18px;font-size:14px;">{% for f in note.flags %}<li>{{ f }}</li>{% endfor %}</ul>{% endif %}
+{% else %}
+  <p style="margin:0;color:#6b6760;">The AI summary wasn't available this week; the numbers below are complete.</p>
+{% endif %}
+{% for f in r.flags %}<p style="margin:6px 0 0 0;font-size:14px;color:#9a6700;">{{ f }}</p>{% endfor %}
+</td></tr>
+
+<tr><td style="padding:8px 24px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="font-size:13px;">
+<tr style="color:#6b6760;text-align:right;">
+  <td style="text-align:left;padding:6px 4px;border-bottom:1px solid #e4e0d8;">Holding</td>
+  <td style="padding:6px 4px;border-bottom:1px solid #e4e0d8;">Week</td>
+  <td style="padding:6px 4px;border-bottom:1px solid #e4e0d8;">Weight</td>
+  <td style="padding:6px 4px;border-bottom:1px solid #e4e0d8;">Share of risk</td>
+  <td style="padding:6px 4px;border-bottom:1px solid #e4e0d8;">Vol 60d</td>
+</tr>
+{% for h in r.holdings %}
+<tr style="text-align:right;">
+  <td style="text-align:left;padding:6px 4px;border-bottom:1px solid #f1eee8;"><strong>{{ h.ticker }}</strong></td>
+  <td style="padding:6px 4px;border-bottom:1px solid #f1eee8;{% if h.week_pct is not none %}color:{{ color(h.week_pct) }};{% endif %}">{{ h.week_pct | pct if h.week_pct is not none else 'n/a' }}</td>
+  <td style="padding:6px 4px;border-bottom:1px solid #f1eee8;">{{ '%.0f' % h.weight }}%</td>
+  <td style="padding:6px 4px;border-bottom:1px solid #f1eee8;">{{ '%.0f' % h.risk }}%{% if h.risk_prev is not none %} <span style="color:#8a857c;">({{ '%.0f' % h.risk_prev }}%)</span>{% endif %}</td>
+  <td style="padding:6px 4px;border-bottom:1px solid #f1eee8;">{{ '%.0f' % h.vol_60d }}%</td>
+</tr>
+{% endfor %}
+</table>
+<p style="margin:6px 0 0 0;font-size:12px;color:#8a857c;">Sectors: {% for k, v in sectors.items() %}{{ k }} {{ '%.0f' % v }}%{% if not loop.last %} · {% endif %}{% endfor %}.
+Limits: VaR {{ limits.max_var_1d_pct }}%, one holding {{ '%.0f' % limits.max_holding_weight_pct }}%, one sector {{ '%.0f' % limits.max_sector_weight_pct }}%. Share of risk in brackets is last week's.</p>
+</td></tr>
+
+{% if r.reasons %}
+<tr><td style="padding:8px 24px 0 24px;font-size:14px;line-height:1.5;">
+<div style="padding:10px;background:#fff8e6;border-radius:8px;border:1px solid #f0e2b8;">
+<strong>Limit crossed:</strong> {{ r.reasons | join('; ') }}.
+{% if not p_plan %}<br>Opus did not review it this time: {{ skipped or 'see the log' }}.{% endif %}
+</div>
+</td></tr>
+{% endif %}
+{% if p_plan %}{% with p = p_plan %}{% include "_plan.html" %}{% endwith %}{% endif %}
+
+<tr><td style="padding:8px 24px 16px 24px;font-size:13px;color:#6b6760;line-height:1.6;">
+{% if pending %}{{ pending }} Opus plan{{ '' if pending == 1 else 's' }} still waiting for your answer (<code>retire plans</code>).<br>{% endif %}
+{{ usage_line }}
+</td></tr>
+{% endblock %}

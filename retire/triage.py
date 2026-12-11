@@ -19,6 +19,13 @@ Catalyst = Literal[
     "management_change", "capital_markets", "macro_or_sector", "no_clear_news", "other",
 ]
 
+# Event tags (tier 2). Tags in config escalation.escalate_on_tags send the alert to Opus.
+EventTag = Literal[
+    "earnings_beat", "earnings_miss", "guidance_raise", "guidance_cut", "upgrade", "downgrade",
+    "lawsuit_or_regulator", "accounting_problem", "deal_or_merger", "exec_change", "layoffs_or_restructuring",
+    "stock_offering_or_buyback", "product_news", "sector_or_macro", "rumor_or_speculation", "no_news",
+]
+
 
 class Triage(BaseModel):
     catalyst_type: Catalyst
@@ -27,6 +34,9 @@ class Triage(BaseModel):
     headline: str = Field(description="What happened, max 12 words, no numbers")
     summary: str = Field(description="2-3 plain-English sentences for a non-expert. No price or percentage figures.")
     source_ids: list[int] = Field(description="ids of the news items that support the summary (max 3)")
+    event_tags: list[EventTag] = Field(default_factory=list,
+                                       description="1-3 tags for what happened, from the allowed list")
+    explains_move: bool = Field(default=True, description="True if the news plausibly explains a move this size")
 
 
 SYSTEM = """You are a careful financial news analyst helping a retired couple understand why one of their \
@@ -39,6 +49,10 @@ executive change, analyst up/downgrade, stock offering).
 - Use catalyst_type "macro_or_sector" only if the news shows the move is about the economy or the whole \
 industry rather than this company.
 - Use "no_clear_news" when nothing in the list plausibly explains a move this size. Never invent a cause.
+
+Also tag the event (event_tags, 1-3 from the allowed list; "no_news" if nothing fits) and say whether the \
+news really explains a move this size (explains_move). Tag what the items say, e.g. "earnings_miss" only if \
+results or outlook fell short of expectations; when in doubt, prefer the milder tag.
 
 Rules:
 - Only use facts present in the provided items. Cite them with source_ids.
@@ -75,6 +89,8 @@ def _check(items: list[news.Item]):
             return "catalyst_type macro_or_sector contradicts company_specific=true; pick the one the news supports."
         if t.catalyst_type not in ("macro_or_sector", "no_clear_news", "other") and not t.company_specific:
             return f"catalyst_type {t.catalyst_type} is company news, so company_specific should be true."
+        if len(t.event_tags) > 3:
+            return "use at most 3 event_tags."
         if t.catalyst_type != "no_clear_news" and not t.source_ids:
             return "cite at least one source_id supporting the cause, or use no_clear_news."
         return None

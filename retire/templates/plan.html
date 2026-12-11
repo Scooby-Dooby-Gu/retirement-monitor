@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block kicker %}Opus review · {{ when }}{% endblock %}
+{% block title %}{{ title }}{% endblock %}
+{% block body %}
+{% include "_plan.html" %}
+<tr><td style="padding:0 24px 16px 24px;font-size:12px;line-height:1.5;color:#8a857c;">
+An automated second opinion from Claude Opus, which looked things up before answering. In back-tests on past
+alerts, no model reliably beat simple rules. Not advice.
+</td></tr>
+{% endblock %}

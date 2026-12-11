@@ -1,0 +1,479 @@
+"""Tier 3: Claude Opus investigates an escalated alert (or a weekly limit breach) with tools and drafts a plan.
+
+Opus decides what to look up: price history against the sector and the S&P 500, fresh news, SEC filings, the
+portfolio's risk numbers, and its own past calls with their outcomes and lessons. It ends by calling
+`submit_answer` with SELL / TRIM / HOLD, a probability, its reasons and a step-by-step plan.
+
+Nothing is ever traded. The plan is saved as `pending` and emailed; the owners approve or reject it with
+`retire plans approve|reject N`. Every API turn is logged with its tokens and cost (usage.py).
+
+Privacy: account owners are sent as "Account A/B", never by name. Position sizes and holdings are sent.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import math
+import time
+from typing import Literal
+
+import pandas as pd
+from pydantic import BaseModel, Field, ValidationError
+
+from . import analytics, db, decide, escalate, news, sizing, usage
+from .config import Settings, env
+from .portfolio import combined_holdings
+
+log = logging.getLogger(__name__)
+
+DEFAULTS = {"model": "claude-opus-5-5", "effort": "high", "max_turns": 10, "timeout_seconds": 300}
+
+
+def cfg(settings: Settings) -> dict:
+    return DEFAULTS | (settings.raw.get("agent") or {})
+
+
+class Step(BaseModel):
+    ticker: str
+    action: Literal["sell", "trim", "hold", "watch"]
+    method: str | None = Field(None, description="sizing method for sell/trim, from the sizing tool")
+    why: str
+    # Filled in by code from the sizing method, never by the model:
+    shares: float | None = None
+    account: str | None = None
+
+
+class Plan(BaseModel):
+    summary: str
+    steps: list[Step]
+    revisit_if: str
+
+
+class Answer(BaseModel):
+    decision: Literal["SELL", "TRIM", "HOLD"]
+    p_lower: float = Field(ge=0, le=1)
+    reasoning: str
+    key_facts: list[str]
+    plan: Plan
+
+
+TOOLS = [
+    {"name": "price_history",
+     "description": "Daily closes for one symbol with its sector ETF and the S&P 500 (SPY): the last `days` rows "
+                    "(each with daily % changes) plus 5/20/60/250-day changes and distance from the 52-week high.",
+     "input_schema": {"type": "object", "properties": {
+         "ticker": {"type": "string", "description": "a holding, a sector ETF, SPY or QQQ"},
+         "days": {"type": "integer", "description": "rows to return, 5 to 120"}},
+         "required": ["ticker", "days"], "additionalProperties": False}},
+    {"name": "news",
+     "description": "Recent headlines (Google News, Finnhub if configured) and SEC 8-K/6-K filings for a holding.",
+     "input_schema": {"type": "object", "properties": {
+         "ticker": {"type": "string"}, "days": {"type": "integer", "description": "look-back, 1 to 30"}},
+         "required": ["ticker", "days"], "additionalProperties": False}},
+    {"name": "sec_filings",
+     "description": "SEC 8-K/6-K filings for a holding in the last `days` days, with what each item means "
+                    "(earnings, executive change, restatement, ...). Links to the filings.",
+     "input_schema": {"type": "object", "properties": {
+         "ticker": {"type": "string"}, "days": {"type": "integer", "description": "1 to 120"}},
+         "required": ["ticker", "days"], "additionalProperties": False}},
+    {"name": "portfolio_risk",
+     "description": "Whole-portfolio risk computed in code: each holding's weight, volatility, beta, 1-day 95% VaR, "
+                    "share of portfolio risk and drawdown; sector weights; portfolio VaR and expected shortfall; "
+                    "the shares held in each account.",
+     "input_schema": {"type": "object", "properties": {}, "additionalProperties": False}},
+    {"name": "past_calls",
+     "description": "Your own earlier calls (and the other models') on this stock or on all holdings, with what "
+                    "the stock did 5 and 20 trading days later, plus the short lessons you wrote about them.",
+     "input_schema": {"type": "object", "properties": {
+         "ticker": {"type": "string", "description": "a holding, or ALL"}},
+         "required": ["ticker"], "additionalProperties": False}},
+    {"name": "sizing",
+     "description": "How many shares to sell, by standard methods computed in code: cap_to_limit, sector_cap, "
+                    "risk_budget, inverse_volatility, var_limit, tolerance_band (if a target is set), scale_out_25/"
+                    "33/50 and exit. Each shows the shares by account and the holding's weight, share of risk, "
+                    "sector weight and portfolio VaR after the sale. Call it before proposing any SELL or TRIM.",
+     "input_schema": {"type": "object", "properties": {"ticker": {"type": "string"}},
+                      "required": ["ticker"], "additionalProperties": False}},
+    {"name": "submit_answer",
+     "description": "Your final answer. Call it exactly once, when you are done looking things up.",
+     "input_schema": {"type": "object", "properties": {
+         "decision": {"type": "string", "enum": ["SELL", "TRIM", "HOLD"],
+                      "description": "SELL the whole position, TRIM part of it, or HOLD"},
+         "p_lower": {"type": "number", "description": "probability (0 to 1) the stock closes lower 20 trading "
+                     "days from now than it is now (weekly review: that the portfolio's riskiest holding does)"},
+         "reasoning": {"type": "string", "description": "4 to 8 plain sentences for a retired couple"},
+         "key_facts": {"type": "array", "items": {"type": "string"},
+                       "description": "2 to 5 facts you found that drove the call"},
+         "plan": {"type": "object", "properties": {
+             "summary": {"type": "string", "description": "one sentence"},
+             "steps": {"type": "array", "items": {"type": "object", "properties": {
+                 "ticker": {"type": "string"},
+                 "action": {"type": "string", "enum": ["sell", "trim", "hold", "watch"]},
+                 "method": {"type": ["string", "null"], "description": "for sell/trim: the sizing method you "
+                            "chose (e.g. risk_budget); the share counts come from it. null for hold/watch"},
+                 "why": {"type": "string", "description": "for sell/trim, say why this method fits"}},
+                 "required": ["ticker", "action", "method", "why"], "additionalProperties": False}},
+             "revisit_if": {"type": "string", "description": "what would change your mind"}},
+             "required": ["summary", "steps", "revisit_if"], "additionalProperties": False}},
+         "required": ["decision", "p_lower", "reasoning", "key_facts", "plan"], "additionalProperties": False}},
+]
+
+SYSTEM = """You are the risk reviewer for a retired couple's stock portfolio, held in two retirement accounts \
+(Account A and Account B). A local model and fixed rules have escalated something to you because it may need a \
+decision. You can look things up with tools before answering.
+
+How to work:
+- Start with past_calls to see how your earlier calls on similar moves turned out and what you learned.
+- Then check what you need: the price history against the sector and the market, the news and SEC filings, \
+and the portfolio's risk. Usually 3 to 6 lookups are enough. Don't repeat a lookup.
+- Before proposing SELL or TRIM, call sizing for that holding.
+- Then call submit_answer once.
+
+How to decide:
+- Judge the next 20 trading days. SELL means exit the whole position, TRIM means sell part of it (say how many \
+shares and from which account), HOLD means keep it. Buying more is not an option.
+- How much to sell is not yours to invent: pick one sizing method per holding and the plan uses its share \
+counts. A crossed limit points to its own method (cap_to_limit, sector_cap, var_limit). A holding carrying \
+outsized risk points to risk_budget or inverse_volatility. When the direction is unclear but exposure should \
+come down, use scale_out_25/33/50. If the reason to own it is broken, exit. Say in the step why it fits.
+- Weigh what the news means for the business, whether the move looks like an overreaction or the start of a \
+trend, the stock's volatility, and how much of the portfolio is at stake. Concentration and risk to the whole \
+portfolio matter more than any one stock's story.
+- Be calibrated: p_lower near 0.5 when the evidence is mixed, far from it only when it is strong. Simple rules \
+are hard to beat after big moves; say so when you have no edge.
+- Use only what the tools and the brief show. The couple decide; you propose. Write plainly, without jargon."""
+
+
+# --------------------------------------------------------------------------------------------
+# Tools
+# --------------------------------------------------------------------------------------------
+
+def _r(x, nd=1):
+    return None if x is None or (isinstance(x, float) and math.isnan(x)) else round(float(x), nd)
+
+
+class Toolbox:
+    """Runs the agent's lookups. `cutoff` (YYYY-MM-DD) hides prices from that day on, for runs on past alerts."""
+
+    def __init__(self, settings: Settings, closes: pd.DataFrame, *, cutoff: str | None = None,
+                 alert_items: list[dict] | None = None, prices: dict[str, float] | None = None):
+        self.s = settings
+        self.closes = closes.sort_index()
+        self.cutoff = cutoff
+        if cutoff:
+            self.closes = self.closes.loc[:pd.Timestamp(cutoff) - pd.Timedelta(days=1)]
+        self.alert_items = alert_items  # backfill: only the news known at the alert
+        holdings = combined_holdings(settings)
+        accounts = sorted({p.account for p in settings.positions})
+        self.alias = {a: chr(ord("A") + i) for i, a in enumerate(accounts)}
+        self.holdings = holdings
+        self.prices = prices or {}   # e.g. the alert price, which isn't in the history on a past alert
+        self.sized: dict[str, dict] = {}
+        self.log: list[dict] = []
+
+    def _symbol(self, t: str) -> str:
+        t = (t or "").upper().strip()
+        if t not in self.closes.columns:
+            raise ValueError(f"unknown symbol {t}; available: {', '.join(sorted(self.closes.columns))}")
+        return t
+
+    def _holding(self, t: str) -> str:
+        t = (t or "").upper().strip()
+        if t not in self.s.tickers:
+            raise ValueError(f"{t} is not a holding; holdings: {', '.join(self.s.tickers)}")
+        return t
+
+    def price_history(self, ticker: str, days: int) -> dict:
+        t = self._symbol(ticker)
+        days = max(5, min(int(days), 120))
+        bench = self.s.benchmark(t) if t in self.s.tickers else "SPY"
+        cols = list(dict.fromkeys([t, bench, "SPY"]))
+        px = self.closes[cols].ffill().dropna()
+        chg = px.pct_change() * 100
+        tail = px.tail(days)
+        rows = [{"date": d.strftime("%Y-%m-%d"), "close": _r(tail.loc[d, t], 2),
+                 **{f"{c}_day_pct": _r(chg.loc[d, c], 2) for c in cols}} for d in tail.index]
+        p = px[t]
+
+        def ch(n):
+            return _r((p.iloc[-1] / p.iloc[-1 - n] - 1) * 100) if len(p) > n else None
+
+        summary = {"last_date": rows[-1]["date"] if rows else None, "chg_5d_pct": ch(5), "chg_20d_pct": ch(20),
+                   "chg_60d_pct": ch(60), "chg_250d_pct": ch(250),
+                   "from_52w_high_pct": _r((p.iloc[-1] / p.tail(252).max() - 1) * 100),
+                   "sector_etf": bench if bench != t else None}
+        for c in cols[1:]:
+            q = px[c]
+            summary[f"{c}_chg_20d_pct"] = _r((q.iloc[-1] / q.iloc[-21] - 1) * 100) if len(q) > 20 else None
+        return {"summary": summary, "rows": rows}
+
+    def news(self, ticker: str, days: int) -> dict:
+        t = self._holding(ticker)
+        if self.alert_items is not None:
+            return {"note": "past alert: only the news known at the time is shown",
+                    "items": [{k: i.get(k) for k in ("kind", "title", "source", "published", "summary")}
+                              for i in self.alert_items]}
+        items = news.gather(t, self.s.name(t), max(1, min(int(days), 30)), 20)
+        return {"items": [{"kind": i.kind, "title": i.title, "source": i.source, "published": i.published[:16],
+                           "summary": i.summary, "url": i.url} for i in items]}
+
+    def sec_filings(self, ticker: str, days: int) -> dict:
+        t = self._holding(ticker)
+        if not env("SEC_CONTACT"):
+            return {"note": "SEC lookups are off (SEC_CONTACT is not set in .env)", "filings": []}
+        if self.alert_items is not None:
+            return {"note": "past alert: filings shown in the news lookup only", "filings": []}
+        items = news.sec_filings(t, max(1, min(int(days), 120)))
+        return {"filings": [{"title": i.title, "date": i.published, "items": i.summary, "url": i.url} for i in items]}
+
+    def portfolio_risk(self) -> dict:
+        closes = self.closes
+        if self.prices and self.cutoff:  # past alert: add the alert-time price so weights reflect the move
+            row = closes.ffill().iloc[[-1]].copy()
+            row.index = [pd.Timestamp(self.cutoff)]
+            for t, px in self.prices.items():
+                row[t] = px
+            closes = pd.concat([closes, row])
+        rep = analytics.risk_report(self.s, closes)
+        p = rep["portfolio"]
+        return {
+            "as_of": rep["as_of"], "lookback_days": rep["lookback_days"],
+            "portfolio": {"vol_ann_pct": _r(p["vol_ann"]), "beta_spy": _r(p["beta_spy"], 2),
+                          "var95_1d_pct": _r(p["var_1d_pct"], 2), "expected_shortfall_1d_pct": _r(p["cvar_1d_pct"], 2),
+                          "max_drawdown_pct": _r(p["max_drawdown_pct"]),
+                          "most_correlated": p["top_correlations"]},
+            "sector_weights_pct": {k: _r(v) for k, v in escalate.sector_weights(self.s, rep).items()},
+            "limits": {k: escalate.cfg(self.s)[k] for k in ("max_var_1d_pct", "max_holding_weight_pct",
+                                                              "max_sector_weight_pct")},
+            "holdings": [{"ticker": h["ticker"], "weight_pct": _r(h["weight"]), "vol_ann_pct": _r(h["vol_ann"]),
+                          "beta_spy": _r(h["beta_spy"], 2), "var95_1d_pct": _r(h["var_1d_pct"], 2),
+                          "share_of_risk_pct": _r(h["risk_contrib_pct"]), "max_drawdown_pct": _r(h["max_drawdown_pct"]),
+                          "shares_by_account": {self.alias[a]: q for a, q in
+                                                self.holdings[h["ticker"]]["by_account"].items()},
+                          "gain_vs_cost_pct": _r((h["value"] / self.holdings[h["ticker"]]["cost_basis"] - 1) * 100)
+                          if self.holdings[h["ticker"]]["cost_basis"] else None}
+                         for h in rep["holdings"]],
+        }
+
+    def past_calls(self, ticker: str) -> dict:
+        t = (ticker or "ALL").upper()
+        if t != "ALL":
+            t = self._holding(t)
+        with db.connect() as conn:
+            sql = ("SELECT d.id, d.model, d.decision, d.p_sell, d.reasoning, a.date, a.ticker, a.raw_pct FROM decisions d"
+                   " JOIN alerts a ON a.id = d.alert_id WHERE d.decision IS NOT NULL AND d.model IN ('opus', 'opus_agent', 'jev')")
+            args: list = []
+            if t != "ALL":
+                sql += " AND a.ticker = ?"
+                args.append(t)
+            if self.cutoff:
+                sql += " AND a.date < ?"
+                args.append(self.cutoff)
+            rows = conn.execute(sql + " ORDER BY a.date DESC LIMIT 30", args).fetchall()
+            calls = []
+            for r in rows:
+                sc = db.scores_for(conn, r["id"])
+                calls.append({"date": r["date"], "ticker": r["ticker"], "move_pct": _r(r["raw_pct"]), "model": r["model"],
+                              "call": r["decision"], "p_lower": _r(r["p_sell"], 2),
+                              **{f"stock_after_{h}d_pct": _r(sc[h]["stock_pct"]) for h in sc},
+                              **{f"right_after_{h}d": bool(sc[h]["correct"]) for h in sc},
+                              "reasoning": (r["reasoning"] or "")[:300] if r["model"] != "jev" else None})
+            lessons = [{"ticker": x["ticker"], "written": x["created_at"][:10], "lesson": x["text"]}
+                       for x in db.recent_lessons(conn, None if t == "ALL" else t, 8)
+                       if not self.cutoff or x["created_at"][:10] < self.cutoff]
+        scored = [c for c in calls if c["model"] in ("opus", "opus_agent") and "right_after_20d" in c]
+        hit = (sum(c["right_after_20d"] for c in scored) / len(scored)) if scored else None
+        return {"your_hit_rate_20d": _r(hit, 2) if hit is not None else "no scored calls yet",
+                "scored_calls": len(scored), "calls": calls, "lessons": lessons}
+
+    def sizing(self, ticker: str) -> dict:
+        t = self._holding(ticker)
+        if t not in self.sized:
+            self.sized[t] = sizing.candidates(self.s, self.closes, t, self.prices, self.alias)
+        return self.sized[t]
+
+    def apply_sizing(self, answer: "Answer") -> str | None:
+        """Replace sell/trim steps with the chosen method's share counts, one step per account.
+
+        Returns a problem to send back to the model, or None.
+        """
+        steps: list[Step] = []
+        for st in answer.plan.steps:
+            if st.action not in ("sell", "trim"):
+                steps.append(st)
+                continue
+            method = "exit" if st.action == "sell" and not st.method else st.method
+            try:
+                cand = self.sizing(st.ticker)
+            except ValueError as exc:
+                return str(exc)
+            m = cand["methods"].get(method or "")
+            if m is None:
+                return (f"step for {st.ticker}: method {method!r} is not one of {sorted(cand['methods'])}. "
+                        "Call sizing and pick one of its methods.")
+            if not m["shares_to_sell"]:
+                return (f"step for {st.ticker}: {method} sells 0 shares (its rule is already met). Pick another "
+                        "method, or make it hold/watch.")
+            for acct, n in m["by_account"].items():
+                steps.append(st.model_copy(update={"method": method, "shares": float(n), "account": acct}))
+        answer.plan.steps = steps
+        return None
+
+    def run(self, name: str, args: dict) -> tuple[str, bool]:
+        """Returns (JSON text, is_error)."""
+        t0 = time.monotonic()
+        try:
+            fn = {"price_history": self.price_history, "news": self.news, "sec_filings": self.sec_filings,
+                  "portfolio_risk": self.portfolio_risk, "past_calls": self.past_calls,
+                  "sizing": self.sizing}[name]
+            out, err = fn(**args), False
+        except Exception as exc:  # noqa: BLE001  (bad ticker, source down): tell the model, keep going
+            out, err = {"error": f"{type(exc).__name__}: {exc}"}, True
+        self.log.append({"tool": name, "args": args, "error": err, "seconds": round(time.monotonic() - t0, 1)})
+        return json.dumps(out, default=str)[:30000], err
+
+
+# --------------------------------------------------------------------------------------------
+# Briefs
+# --------------------------------------------------------------------------------------------
+
+def alert_brief(c: dict, reasons: list[str]) -> str:
+    """The escalated alert, built from decide.build_context (same facts the one-shot models see)."""
+    return ("ESCALATED ALERT\nWhy it was escalated: " + "; ".join(reasons) + "\n\n" + decide.render_prompt(c)
+            .replace("Decide: SELL the whole position now, or HOLD it.", "")
+            + "\nLook into it, then call submit_answer: SELL, TRIM or HOLD, with a plan.")
+
+
+def weekly_brief(review: dict, reasons: list[str]) -> str:
+    lines = ["WEEKLY RISK REVIEW: a portfolio limit was crossed.", "Why it was escalated: " + "; ".join(reasons), "",
+             "This week's numbers (computed in code):", json.dumps(review["facts"], indent=1, default=str), "",
+             "Look into it, then call submit_answer. decision: TRIM if something should be reduced, else HOLD. "
+             "In the plan, say which holdings, how many shares and from which account."]
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------------------------
+# The loop
+# --------------------------------------------------------------------------------------------
+
+def investigate(settings: Settings, brief: str, toolbox: Toolbox, *, run_ref: str, alert_id=None,
+                client=None) -> dict:
+    """Run Opus with tools until it submits an answer. Returns {answer, tool_log, cost_usd, turns, seconds}.
+
+    Raises RuntimeError on refusal, a missing key, or no answer within max_turns.
+    """
+    c = cfg(settings)
+    if client is None:
+        if not env("ANTHROPIC_API_KEY"):
+            raise RuntimeError("ANTHROPIC_API_KEY is not set in .env")
+        import anthropic
+        client = anthropic.Anthropic(api_key=env("ANTHROPIC_API_KEY"), timeout=c["timeout_seconds"])
+    messages: list[dict] = [{"role": "user", "content": brief}]
+    total, t_start = 0.0, time.monotonic()
+    for turn in range(1, c["max_turns"] + 1):
+        t0 = time.monotonic()
+        resp = client.messages.create(
+            model=c["model"], max_tokens=16000, system=SYSTEM, tools=TOOLS, messages=messages,
+            thinking={"type": "adaptive"}, output_config={"effort": c["effort"]},
+            cache_control={"type": "ephemeral"},  # the growing conversation is re-read from cache each turn
+        )
+        total += usage.record(resp.model, resp.usage, "agent", ref=f"{run_ref}:turn{turn}", alert_id=alert_id,
+                              seconds=round(time.monotonic() - t0, 1))
+        if resp.stop_reason == "refusal":
+            raise RuntimeError(f"Opus declined: {getattr(resp, 'stop_details', None)}")
+        if resp.stop_reason == "max_tokens":
+            raise RuntimeError("Opus ran out of output tokens")
+        messages.append({"role": "assistant", "content": resp.content})
+        results, answer, problem = [], None, None
+        for block in resp.content:
+            if block.type != "tool_use":
+                continue
+            if block.name == "submit_answer":
+                try:
+                    answer = Answer.model_validate(block.input)
+                    problem = toolbox.apply_sizing(answer)
+                    if problem:
+                        raise ValueError(problem)
+                    results.append({"type": "tool_result", "tool_use_id": block.id, "content": "received"})
+                except (ValidationError, ValueError) as exc:
+                    answer, problem = None, str(exc)[:1500]
+                    results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": True,
+                                    "content": f"Invalid answer, fix and call submit_answer again: {problem}"})
+            else:
+                text, err = toolbox.run(block.name, dict(block.input or {}))
+                results.append({"type": "tool_result", "tool_use_id": block.id, "content": text, "is_error": err})
+        if answer is not None:
+            return {"answer": answer, "tool_log": toolbox.log, "cost_usd": total, "turns": turn,
+                    "seconds": round(time.monotonic() - t_start, 1)}
+        if not results:  # ended with text and no answer: ask for it
+            messages.append({"role": "user", "content": "Please call submit_answer now with your final answer."})
+            continue
+        if turn == c["max_turns"] - 1:
+            results.append({"type": "text", "text": "That was your last lookup. Call submit_answer now."})
+        messages.append({"role": "user", "content": results})
+    raise RuntimeError(f"no answer after {c['max_turns']} turns")
+
+
+def _alert_row(move, triage_result: dict, alert_id: int | None) -> dict:
+    t = triage_result.get("llm")
+    return {"id": alert_id, "ticker": move.ticker, "date": move.date, "raw_pct": move.raw_pct,
+            "abnormal_pct": move.abnormal_pct, "z": move.z, "created_at": db.now_iso(),
+            "triage": json.dumps({"llm": t, "sources": triage_result.get("sources", []),
+                                  "items": triage_result.get("items", [])})}
+
+
+def review_alert(settings: Settings, alert, closes: pd.DataFrame, reasons: list[str], *, mode: str = "live",
+                 client=None) -> dict:
+    """Escalated alert -> Opus investigation -> saved plan (+ a decisions row `opus_agent` for the backtest).
+
+    `alert` is a row from the alerts table (or the same shape). Returns {plan_id, answer, cost_usd, ...}.
+    """
+    ctx = decide.build_context(settings, alert, closes)
+    items = None
+    if mode != "live":
+        tri = json.loads(alert["triage"]) if alert["triage"] else {}
+        items = (tri or {}).get("items") or []
+    box = Toolbox(settings, closes, cutoff=alert["date"] if mode != "live" else None, alert_items=items,
+                  prices={alert["ticker"]: ctx["price"]})
+    run_ref = f"agent:{alert['id']}-{int(time.time())}"
+    out = investigate(settings, alert_brief(ctx, reasons), box, run_ref=run_ref, alert_id=alert["id"], client=client)
+    a: Answer = out["answer"]
+    plan = a.model_dump() | {"reasons": reasons, "accounts": {v: k for k, v in box.alias.items()},
+                             "cost_usd": out["cost_usd"], "turns": out["turns"], "seconds": out["seconds"],
+                             "sizing": box.sized}
+    with db.connect() as conn:
+        plan_id = db.save_plan(conn, "alert", alert["id"], alert["ticker"], a.decision, a.p_lower, plan, out["tool_log"])
+        if alert["id"] is not None:
+            db.save_decision(conn, {"alert_id": alert["id"], "model": "opus_agent", "model_id": cfg(settings)["model"],
+                                    "decision": "SELL" if a.p_lower >= 0.5 else "HOLD", "p_sell": a.p_lower,
+                                    "reasoning": a.reasoning, "mode": mode, "prompt": "[agent]\n" + alert_brief(ctx, reasons),
+                                    "raw": json.dumps(plan), "seconds": out["seconds"]})
+    return out | {"plan_id": plan_id, "plan": plan}
+
+
+def review_portfolio(settings: Settings, review: dict, closes: pd.DataFrame, reasons: list[str], client=None) -> dict:
+    box = Toolbox(settings, closes)
+    out = investigate(settings, weekly_brief(review, reasons), box, run_ref=f"agent:weekly-{int(time.time())}",
+                      client=client)
+    a: Answer = out["answer"]
+    plan = a.model_dump() | {"reasons": reasons, "accounts": {v: k for k, v in box.alias.items()},
+                             "cost_usd": out["cost_usd"], "turns": out["turns"], "seconds": out["seconds"],
+                             "sizing": box.sized}
+    with db.connect() as conn:
+        plan_id = db.save_plan(conn, "weekly", None, None, a.decision, a.p_lower, plan, out["tool_log"])
+    return out | {"plan_id": plan_id, "plan": plan}
+
+
+def plan_for_email(settings: Settings, plan_row) -> dict:
+    """A saved plan, with account letters turned back into owner names, for the email template."""
+    p = json.loads(plan_row["plan"])
+    owners = {pos.account: pos.owner for pos in settings.positions}
+    letter_to_owner = {k: owners.get(v, v) for k, v in (p.get("accounts") or {}).items()}
+    for s in p["plan"]["steps"]:
+        s["account_name"] = letter_to_owner.get(s.get("account") or "", "both accounts" if not s.get("account") else s["account"])
+        m = ((p.get("sizing") or {}).get(s["ticker"]) or {}).get("methods", {}).get(s.get("method") or "")
+        if m:
+            s["method_rule"] = m["rule"]
+            s["after"] = m["after"]
+    return p | {"id": plan_row["id"], "status": plan_row["status"], "ticker": plan_row["ticker"],
+                "kind": plan_row["kind"], "tools_used": [t["tool"] for t in json.loads(plan_row["tool_log"] or "[]")]}

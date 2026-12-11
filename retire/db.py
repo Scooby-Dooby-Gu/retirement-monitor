@@ -75,6 +75,61 @@ CREATE TABLE IF NOT EXISTS decisions (    -- SELL/HOLD calls from outside models
     created_at TEXT NOT NULL,
     UNIQUE (alert_id, model)
 );
+CREATE TABLE IF NOT EXISTS api_usage (    -- every paid model call (Anthropic): tokens and cost
+    id           INTEGER PRIMARY KEY,
+    created_at   TEXT NOT NULL,
+    model_id     TEXT NOT NULL,
+    purpose      TEXT NOT NULL,       -- decision | agent | lesson
+    ref          TEXT UNIQUE,         -- e.g. decision:12, agent:3:turn2 (stops double counting)
+    alert_id     INTEGER,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,   -- includes thinking
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens  INTEGER NOT NULL DEFAULT 0,
+    cost_usd     REAL NOT NULL,
+    seconds      REAL
+);
+CREATE INDEX IF NOT EXISTS api_usage_created ON api_usage(created_at);
+CREATE TABLE IF NOT EXISTS escalations (  -- tier 2 -> tier 3 decisions, escalated or not
+    id         INTEGER PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    kind       TEXT NOT NULL,         -- alert | weekly
+    alert_id   INTEGER,
+    reasons    TEXT NOT NULL,         -- JSON list of plain-English reasons (empty = not escalated)
+    status     TEXT NOT NULL,         -- not_escalated | skipped | ran | failed
+    detail     TEXT,
+    plan_id    INTEGER
+);
+CREATE TABLE IF NOT EXISTS plans (        -- Opus's proposals. Nothing is ever traded; the owners approve or reject.
+    id         INTEGER PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    kind       TEXT NOT NULL,         -- alert | weekly
+    alert_id   INTEGER,
+    ticker     TEXT,
+    decision   TEXT,                  -- SELL | TRIM | HOLD
+    p_sell     REAL,
+    plan       TEXT NOT NULL,         -- JSON from the agent
+    tool_log   TEXT,                  -- JSON list of the lookups it made
+    status     TEXT NOT NULL DEFAULT 'pending',   -- pending | approved | rejected
+    decided_at TEXT,
+    note       TEXT
+);
+CREATE TABLE IF NOT EXISTS call_scores (  -- learning loop: each call checked at 5 and 20 trading days
+    decision_id INTEGER NOT NULL REFERENCES decisions(id),
+    horizon     INTEGER NOT NULL,
+    scored_at   TEXT NOT NULL,
+    stock_pct   REAL NOT NULL,        -- from the alert price to the close `horizon` trading days later
+    spy_pct     REAL,
+    correct     INTEGER NOT NULL,     -- SELL and stock lower, or HOLD and not lower
+    PRIMARY KEY (decision_id, horizon)
+);
+CREATE TABLE IF NOT EXISTS lessons (      -- short notes Opus writes about its own past calls, read next time
+    id          INTEGER PRIMARY KEY,
+    created_at  TEXT NOT NULL,
+    decision_id INTEGER UNIQUE,
+    ticker      TEXT,
+    text        TEXT NOT NULL
+);
 """
 
 
@@ -208,3 +263,69 @@ def all_decisions(conn) -> list[sqlite3.Row]:
     return conn.execute(
         "SELECT d.*, a.date AS alert_date, a.ticker, a.raw_pct, a.created_at AS alert_created_at"
         " FROM decisions d JOIN alerts a ON a.id = d.alert_id ORDER BY a.date, a.id, d.model").fetchall()
+
+
+# ---- tiers 2 and 3: usage, escalations, plans, learning loop ----
+
+def save_usage(conn, row: dict) -> bool:
+    """Insert one usage row. Returns False if `ref` was already recorded."""
+    cols = ["created_at", "model_id", "purpose", "ref", "alert_id", "input_tokens", "output_tokens",
+            "cache_write_tokens", "cache_read_tokens", "cost_usd", "seconds"]
+    row = {"created_at": now_iso()} | row
+    cur = conn.execute(f"INSERT OR IGNORE INTO api_usage({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                       [row.get(c) for c in cols])
+    return cur.rowcount > 0
+
+
+def usage_since(conn, since_iso: str) -> list[sqlite3.Row]:
+    return conn.execute("SELECT * FROM api_usage WHERE created_at >= ? ORDER BY created_at", (since_iso,)).fetchall()
+
+
+def save_escalation(conn, kind: str, alert_id, reasons: list[str], status: str, detail: str = "",
+                    plan_id=None) -> int:
+    cur = conn.execute(
+        "INSERT INTO escalations(created_at, kind, alert_id, reasons, status, detail, plan_id) VALUES (?,?,?,?,?,?,?)",
+        (now_iso(), kind, alert_id, json.dumps(reasons), status, detail, plan_id))
+    return cur.lastrowid
+
+
+def save_plan(conn, kind: str, alert_id, ticker, decision, p_sell, plan: dict, tool_log: list) -> int:
+    cur = conn.execute(
+        "INSERT INTO plans(created_at, kind, alert_id, ticker, decision, p_sell, plan, tool_log) VALUES (?,?,?,?,?,?,?,?)",
+        (now_iso(), kind, alert_id, ticker, decision, p_sell, json.dumps(plan), json.dumps(tool_log)))
+    return cur.lastrowid
+
+
+def get_plan(conn, plan_id: int):
+    return conn.execute("SELECT * FROM plans WHERE id = ?", (plan_id,)).fetchone()
+
+
+def list_plans(conn, status: str | None = None) -> list[sqlite3.Row]:
+    if status:
+        return conn.execute("SELECT * FROM plans WHERE status = ? ORDER BY id", (status,)).fetchall()
+    return conn.execute("SELECT * FROM plans ORDER BY id").fetchall()
+
+
+def set_plan_status(conn, plan_id: int, status: str, note: str = "") -> None:
+    conn.execute("UPDATE plans SET status = ?, decided_at = ?, note = ? WHERE id = ?",
+                 (status, now_iso(), note, plan_id))
+
+
+def save_score(conn, decision_id: int, horizon: int, stock_pct: float, spy_pct, correct: bool) -> None:
+    conn.execute("INSERT OR REPLACE INTO call_scores(decision_id, horizon, scored_at, stock_pct, spy_pct, correct)"
+                 " VALUES (?,?,?,?,?,?)", (decision_id, horizon, now_iso(), stock_pct, spy_pct, int(correct)))
+
+
+def scores_for(conn, decision_id: int) -> dict[int, sqlite3.Row]:
+    return {r["horizon"]: r for r in conn.execute("SELECT * FROM call_scores WHERE decision_id = ?", (decision_id,))}
+
+
+def save_lesson(conn, decision_id: int, ticker: str, text: str) -> None:
+    conn.execute("INSERT OR REPLACE INTO lessons(created_at, decision_id, ticker, text) VALUES (?,?,?,?)",
+                 (now_iso(), decision_id, ticker, text))
+
+
+def recent_lessons(conn, ticker: str | None = None, limit: int = 8) -> list[sqlite3.Row]:
+    if ticker:
+        return conn.execute("SELECT * FROM lessons WHERE ticker = ? ORDER BY id DESC LIMIT ?", (ticker, limit)).fetchall()
+    return conn.execute("SELECT * FROM lessons ORDER BY id DESC LIMIT ?", (limit,)).fetchall()

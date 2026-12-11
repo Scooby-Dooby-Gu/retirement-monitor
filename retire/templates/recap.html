@@ -72,5 +72,6 @@
 {% for a in s.accounts.values() %}{{ a.owner }}: {{ a.value_end | money }} ({{ a.month_pct | pct }}){% if not loop.last %} · {% endif %}{% endfor %}
 <br>{{ alerts | length }} news alert{{ '' if alerts | length == 1 else 's' }} this month{% for a in alerts %}{% if loop.first %}: {% endif %}{{ a.ticker }} {{ a.raw_pct | pct }} on {{ a.date[5:] }}{% if not loop.last %}, {% endif %}{% endfor %}.
 <br>Returns assume today's holdings were held all period.
+{% if usage_line %}<br>{{ usage_line }}{% endif %}
 </td></tr>
 {% endblock %}

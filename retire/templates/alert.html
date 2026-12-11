@@ -75,6 +75,15 @@ comparison. In back-tests on past alerts, none of them reliably beat simple rule
 </td></tr>
 {% endif %}
 
+{% if escalation %}
+<tr><td style="padding:0 24px 12px 24px;">
+<div style="font-size:14px;line-height:1.5;padding:10px;background:#fff8e6;border-radius:8px;border:1px solid #f0e2b8;">
+  <strong>Sent to Claude Opus for a closer look</strong> ({{ escalation | join('; ') }}).
+  You'll get a separate email with its findings and a proposed plan.
+</div>
+</td></tr>
+{% endif %}
+
 <tr><td style="padding:0 24px 16px 24px;font-size:13px;color:#6b6760;">
 Portfolio today: {{ snap.total_value | money }} ({{ snap.day_change | signed_money }}).
 </td></tr>

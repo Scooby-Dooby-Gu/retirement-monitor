@@ -5,7 +5,7 @@ import json
 import logging
 from datetime import date, datetime
 
-from . import db, decide, detector, market, notify, portfolio, recap, triage
+from . import db, decide, detector, escalate, market, notify, portfolio, recap, triage
 from .config import Settings
 
 log = logging.getLogger(__name__)
@@ -64,6 +64,8 @@ def _check_one(settings: Settings, ticker: str, closes, positions: dict, snap: d
     suppressed = triage.should_suppress(result, settings.triage)
     t = result.get("llm")
     calls = []
+    # Tier 2 -> 3: fixed rules decide whether Opus takes a closer look (after this email goes out).
+    reasons = [] if suppressed else escalate.alert_reasons(settings, move, result, positions[ticker])
     if not suppressed:
         # Outside models' SELL/HOLD calls, shown in the email (config decisions.in_email). Never raises.
         if decide.in_email(settings):
@@ -71,7 +73,7 @@ def _check_one(settings: Settings, ticker: str, closes, positions: dict, snap: d
         subject = f"{ticker} {move.raw_pct:+.1f}% today" + (f": {t['headline']}" if t else "")
         html = notify.render("alert.html", move=move, name=settings.name(ticker), t=t,
                              sources=result.get("sources", []), position=positions[ticker], snap=snap,
-                             calls=calls)
+                             calls=calls, escalation=reasons)
         # deliver() queues the email for retry instead of raising, so the alert is always logged below
         # and the next check doesn't send a duplicate.
         where = notify.deliver(subject, html, kind=f"alert-{ticker}", dry_run=dry_run)
@@ -89,7 +91,52 @@ def _check_one(settings: Settings, ticker: str, closes, positions: dict, snap: d
         elif decide.enabled(settings):
             # Not in the email (or suppressed): ask after the alert is logged, log only. Never raises.
             decide.decide_live(settings, alert_id, closes)
+        if not suppressed:
+            where_opus = escalate_alert(settings, alert_id, reasons, closes)
+            if where_opus:
+                summary.setdefault("escalations", []).append({"ticker": ticker, "result": where_opus})
+    elif reasons:
+        summary.setdefault("escalations", []).append({"ticker": ticker, "result": "dry run, would escalate: "
+                                                      + "; ".join(reasons)})
     summary["alerts"].append({"ticker": ticker, "raw_pct": move.raw_pct, "z": move.z, "result": where})
+
+
+def escalate_alert(settings: Settings, alert_id: int, reasons: list[str], closes, *, dry_run: bool = False,
+                   mode: str = "live", force: bool = False) -> str | None:
+    """Run the Opus investigation for an escalated alert and email its plan. Never raises.
+
+    Returns what happened (for the run log), or None when the alert wasn't escalated.
+    """
+    from . import agent
+
+    with db.connect() as conn:
+        if not reasons:
+            db.save_escalation(conn, "alert", alert_id, [], "not_escalated")
+            return None
+        alert = db.get_alert(conn, alert_id)
+    block = None if force else escalate.budget_block(settings)
+    if block:
+        with db.connect() as conn:
+            db.save_escalation(conn, "alert", alert_id, reasons, "skipped", block)
+        log.warning("not escalating alert %s: %s", alert_id, block)
+        return f"skipped: {block}"
+    try:
+        out = agent.review_alert(settings, alert, closes, reasons, mode=mode)
+    except Exception as exc:  # noqa: BLE001
+        log.exception("Opus review of alert %s failed", alert_id)
+        with db.connect() as conn:
+            db.save_escalation(conn, "alert", alert_id, reasons, "failed", f"{type(exc).__name__}: {exc}"[:1000])
+        return f"failed: {type(exc).__name__}: {exc}"[:300]
+    with db.connect() as conn:
+        db.save_escalation(conn, "alert", alert_id, reasons, "ran", "", out["plan_id"])
+        p = agent.plan_for_email(settings, db.get_plan(conn, out["plan_id"]))
+    a = out["answer"]
+    title = f"{alert['ticker']}: Opus proposes {a.decision}"
+    html = notify.render("plan.html", p=p, title=title, when=alert["date"])
+    where = notify.deliver(f"{title} (plan #{out['plan_id']}, needs your OK)", html,
+                           kind=f"plan-{out['plan_id']}", dry_run=dry_run)
+    log.info("Opus plan %s for alert %s: %s, $%.2f, %s", out["plan_id"], alert_id, a.decision, out["cost_usd"], where)
+    return f"plan #{out['plan_id']} {a.decision} (${out['cost_usd']:.2f}): {where}"
 
 
 def previous_month(today: date) -> tuple[int, int]:
@@ -111,10 +158,59 @@ def run_recap(settings: Settings, year: int, month: int, *, dry_run: bool = Fals
                        "headline": t["headline"] if t else None})
 
     narrative, error = recap.write_narrative(stats, alerts, settings.llm)
-    html = notify.render("recap.html", s=stats, n=narrative, alerts=alerts)
+    from . import usage
+    usage_line = usage.summary_line(days=None, month=f"{year}-{month:02d}")
+    html = notify.render("recap.html", s=stats, n=narrative, alerts=alerts, usage_line=usage_line)
     where = notify.deliver(recap.subject(stats), html, kind=f"recap-{year}-{month:02d}", dry_run=dry_run)
     return {"status": "ok", "month": f"{year}-{month:02d}", "narrative": narrative is not None,
             "llm_error": error, "result": where}
+
+
+def run_weekly(settings: Settings, *, dry_run: bool = False, closes=None, client=None) -> dict:
+    """Weekly whole-portfolio review: code computes risk, Gemma explains it, Opus drafts a plan if a limit is crossed."""
+    from . import agent, review, usage
+
+    closes = closes if closes is not None else market.fetch_closes(settings.all_symbols, period="2y")
+    r = review.compute(settings, closes)
+    note, error = review.write_note(r, settings.llm)
+    plan, skipped = None, None
+    if r["reasons"]:
+        skipped = escalate.budget_block(settings)
+        if dry_run and client is None:
+            skipped = "dry run"
+        if not skipped:
+            try:
+                out = agent.review_portfolio(settings, r, closes, r["reasons"], client=client)
+                with db.connect() as conn:
+                    db.save_escalation(conn, "weekly", None, r["reasons"], "ran", "", out["plan_id"])
+                    plan = agent.plan_for_email(settings, db.get_plan(conn, out["plan_id"]))
+            except Exception as exc:  # noqa: BLE001
+                log.exception("Opus weekly review failed")
+                skipped = f"it failed ({type(exc).__name__})"
+                with db.connect() as conn:
+                    db.save_escalation(conn, "weekly", None, r["reasons"], "failed", str(exc)[:1000])
+        elif not dry_run:
+            with db.connect() as conn:
+                db.save_escalation(conn, "weekly", None, r["reasons"], "skipped", skipped)
+    with db.connect() as conn:
+        pending = len(db.list_plans(conn, "pending"))
+    from .escalate import cfg as esc_cfg, sector_weights
+    html = notify.render("review.html", r=r, note=note, p_plan=plan, skipped=skipped, pending=pending,
+                         usage_line=usage.summary_line(days=7), sectors=sector_weights(settings, r["risk"]),
+                         limits=esc_cfg(settings))
+    subject = f"Weekly risk review: {'limit crossed' if r['reasons'] else 'within limits'}" + \
+        (f", Opus proposes {plan['decision']}" if plan else "")
+    where = notify.deliver(subject, html, kind=f"weekly-{r['facts']['as_of']}", dry_run=dry_run)
+    return {"status": "ok", "as_of": r["facts"]["as_of"], "reasons": r["reasons"], "flags": r["flags"],
+            "llm_error": error, "plan": plan["id"] if plan else None, "skipped": skipped, "result": where}
+
+
+def run_learn(settings: Settings, closes=None) -> dict:
+    """Daily: score past calls at 5 and 20 trading days; Opus writes lessons on its scored calls."""
+    from . import learn
+
+    closes = closes if closes is not None else market.fetch_closes(settings.all_symbols, period="2y")
+    return {"status": "ok"} | learn.run(settings, closes)
 
 
 def send_failure(settings: Settings, kind: str, error: str) -> None:

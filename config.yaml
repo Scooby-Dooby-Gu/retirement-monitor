@@ -59,3 +59,52 @@ decisions:
     opus_v2:        { provider: anthropic,            model: claude-opus-5-5, effort: high, prompt: v2, live: false }
     gemini_neon_v2: { provider: gemini,               model: gemini-4-neon, prompt: v2, live: false }
     jev_v2:         { provider: openrouter_decisions, model: typesafe/jev-1.14, prompt: v2, live: false }
+
+# ---------------------------------------------------------------------------------------------
+# Three tiers. 1) code: prices, risk numbers, limits (every 15 minutes). 2) Gemma: news summary,
+# event tags, weekly note. 3) Claude Opus, only when escalated: investigates with tools and drafts a
+# plan for you to approve. Nothing is ever traded.
+# ---------------------------------------------------------------------------------------------
+escalation:
+  enabled: true
+  big_move_multiple: 2.0          # escalate moves of 2 x detector.min_abs_move_pct (4%) = 8% or more
+  escalate_on_tags: [earnings_miss, guidance_cut, downgrade, lawsuit_or_regulator, accounting_problem,
+                     deal_or_merger, exec_change, stock_offering_or_buyback]
+  escalate_when_unsure: true      # Gemma failed, low confidence, no clear news, or news doesn't explain the move
+  # Portfolio limits, checked by the weekly review (holding weight also on each alert).
+  max_var_1d_pct: 4.0             # 1-day 95% VaR of the whole portfolio
+  max_holding_weight_pct: 35.0
+  max_sector_weight_pct: 45.0
+  var_jump_pct: 50.0              # flag (no escalation) when VaR rises this much in a week
+  # Cost guards for tier 3. A skipped escalation is logged and shown in the email.
+  monthly_budget_usd: 25.0
+  max_agent_runs_per_day: 3
+
+agent:                            # tier 3: Opus with tools (retire/agent.py)
+  model: claude-opus-5-5
+  effort: high
+  max_turns: 10                   # API round trips per investigation
+  timeout_seconds: 300
+
+# How much Opus may propose to sell: it picks one of these methods and the share counts come from code
+# (retire/sizing.py). Remove a method from the list to take it off the menu.
+sizing:
+  methods: [cap_to_limit, sector_cap, risk_budget, inverse_volatility, var_limit, tolerance_band, scale_out, exit]
+  max_risk_share_pct: 25.0        # risk_budget: one holding may carry at most this share of total portfolio risk
+  scale_out_fractions: [0.25, 0.33, 0.5]
+  target_weights: {}              # optional, e.g. {TGT: 20}; turns on tolerance_band for those tickers
+  band_relative_pct: 20.0         # tolerance_band acts once a holding is 20% above its target (e.g. 24% vs 20%)
+  lookback_days: 252
+
+weekly_review:
+  enabled: true
+  day: fri
+  time: "17:00"                   # Eastern; runs on the first tick after this, any day later that week
+
+learning:                         # score every call at 5 and 20 trading days; Opus writes short lessons
+  enabled: true
+  time: "16:45"
+
+# USD per million tokens, from Anthropic's pricing page (checked 2026-12-11). Used for `retire usage`.
+anthropic_pricing:
+  claude-opus-5-5: { input: 4.00, output: 20.00, cache_write_5m: 5.00, cache_write_1h: 8.00, cache_read: 0.20 }

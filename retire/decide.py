@@ -396,6 +396,11 @@ def save_rows(alert_id: int, rows: list[dict], mode: str) -> None:
     with db.connect() as conn:
         for r in rows:
             db.save_decision(conn, r | {"alert_id": alert_id, "mode": mode})
+    from . import usage  # tokens and cost of the Opus calls, from their saved responses
+    try:
+        usage.sync_decisions()
+    except Exception:  # noqa: BLE001
+        log.exception("usage sync failed")
 
 
 DISPLAY = {"opus": "Claude Opus 5.5", "gemini_neon": "Gemini 4 Neon", "jev": "Jev (via OpenRouter)"}

@@ -1,0 +1,49 @@
+{# A proposed plan from Opus. Expects `p` from agent.plan_for_email. #}
+{% set dcolor = {'SELL': '#cf222e', 'TRIM': '#9a6700', 'HOLD': '#1a7f37'} %}
+<tr><td style="padding:8px 24px;">
+<div style="font-size:15px;line-height:1.6;">
+  Proposal: <strong style="color:{{ dcolor[p.decision] }};">{{ p.decision }}</strong>
+  <span style="font-size:13px;color:#6b6760;">· {{ '%.0f' % (p.p_lower * 100) }}% chance it's lower in a month</span>
+</div>
+<p style="margin:6px 0 0 0;font-size:15px;line-height:1.6;">{{ p.plan.summary }}</p>
+</td></tr>
+
+<tr><td style="padding:4px 24px;">
+<div style="font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:#6b6760;margin:6px 0;">Proposed steps</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="font-size:14px;">
+{% for s in p.plan.steps %}
+<tr>
+  <td style="padding:6px 4px;border-bottom:1px solid #f1eee8;vertical-align:top;white-space:nowrap;">
+    <strong>{{ s.action | capitalize }} {{ s.ticker }}</strong>{% if s.shares %}<br><span style="color:#6b6760;">{{ '%g' % s.shares }} shares</span>{% endif %}
+  </td>
+  <td style="padding:6px 4px;border-bottom:1px solid #f1eee8;vertical-align:top;color:#6b6760;white-space:nowrap;">{{ s.account_name }}</td>
+  <td style="padding:6px 4px;border-bottom:1px solid #f1eee8;vertical-align:top;">{{ s.why }}
+    {% if s.method_rule %}<br><span style="font-size:12px;color:#8a857c;">Sizing: {{ s.method | replace('_', ' ') }} ({{ s.method_rule }}).
+    Afterwards {{ s.ticker }} is {{ s.after.weight_pct }}% of the portfolio and {{ s.after.share_of_risk_pct }}% of its risk.</span>{% endif %}
+  </td>
+</tr>
+{% endfor %}
+</table>
+<p style="margin:8px 0 0 0;font-size:13px;color:#6b6760;">Would change its mind if: {{ p.plan.revisit_if }}</p>
+</td></tr>
+
+<tr><td style="padding:8px 24px;font-size:14px;line-height:1.6;">
+<div style="font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:#6b6760;margin-bottom:4px;">Why</div>
+{{ p.reasoning }}
+{% if p.key_facts %}
+<ul style="margin:6px 0 0 0;padding-left:18px;color:#3d3a35;">
+{% for f in p.key_facts %}<li>{{ f }}</li>{% endfor %}
+</ul>
+{% endif %}
+</td></tr>
+
+<tr><td style="padding:8px 24px 12px 24px;">
+<div style="font-size:13px;line-height:1.5;padding:10px;background:#faf9f6;border-radius:8px;color:#3d3a35;">
+  <strong>Nothing has been traded.</strong> This is plan #{{ p.id }}, waiting for you. To record your answer:
+  <code>retire plans approve {{ p.id }}</code> or <code>retire plans reject {{ p.id }}</code>. Any trade is yours to place at the broker.
+  <div style="font-size:12px;color:#8a857c;margin-top:4px;">
+  Escalated because: {{ p.reasons | join('; ') }}. Opus looked up: {{ p.tools_used | join(', ') or 'nothing' }}.
+  {{ p.turns }} steps, {{ '%.0f' % p.seconds }}s, API cost ${{ '%.2f' % p.cost_usd }}.
+  </div>
+</div>
+</td></tr>

@@ -709,3 +709,86 @@ erDiagram
     ALERTS }o--|| PRICES : "detected from"
     RUNS ||--o{ ALERTS : "produces"
 ```
+
+## 11. Three tiers: code, Gemma, Opus (added 2026-12-11)
+
+The monitor works in three tiers, each more capable and more expensive than the one before.
+
+| Tier | Who | When | What it does |
+|---|---|---|---|
+| 1 | Code | every 15 minutes, weekly | prices, detector, risk numbers (`analytics.py`), fixed limits, escalation rules (`escalate.py`) |
+| 2 | Gemma (local) | every alert, every weekly review | news summary, event tags (`earnings_miss`, `guidance_cut`, `downgrade`, ...), "does the news explain the move?", weekly risk note (`review.py`) |
+| 3 | Claude Opus 5.5 | only when escalated | investigates with tools, gives SELL / TRIM / HOLD with a plan for the owners to approve (`agent.py`) |
+
+### 11.1 Escalation (tier 2 → 3)
+
+Code decides, from `config.yaml` `escalation`, so Gemma can't skip an escalation that should happen:
+
+- a move of at least `big_move_multiple` × `detector.min_abs_move_pct` (2 × 4% = 8%)
+- a serious event tag from Gemma (`escalate_on_tags`)
+- Gemma unsure: no summary, low confidence, `no_clear_news`, or `explains_move: false`
+- one holding above `max_holding_weight_pct` (on alerts and weekly), portfolio 1-day VaR above `max_var_1d_pct`,
+  or one sector above `max_sector_weight_pct` (weekly)
+
+Macro/sector alerts that triage suppresses are never escalated. Cost guards: `monthly_budget_usd` and
+`max_agent_runs_per_day`; a skipped escalation is logged in `escalations` and shown in the email.
+
+### 11.2 The Opus investigation (`agent.py`)
+
+A manual tool loop on the Messages API (adaptive thinking, effort `high`, automatic prompt caching). Tools:
+`price_history` (vs sector and S&P 500), `news`, `sec_filings` (needs `SEC_CONTACT`), `portfolio_risk`,
+`past_calls` (its own and the other models' calls with 5/20-day outcomes and lessons), and `submit_answer`.
+At most `agent.max_turns` round trips. A bad or missing answer is sent back for a retry; a refusal, a missing key
+or no answer raises, and the caller logs `failed` without affecting the alert. Account owners are sent as
+"Account A/B". On past alerts (`retire escalate`) prices stop the day before the alert and news is limited to
+what triage saw then.
+
+The alert email goes out first (with a note that Opus is looking); the plan follows as a separate email. Plans
+are saved in `plans` as `pending`; `retire plans approve|reject N` records the answer. Nothing is traded.
+Each investigation also writes an `opus_agent` row to `decisions`, so `retire backtest` scores it next to
+the one-shot models. The one-shot prompt-v1 calls stay as they were (the 61-case backtest found v1 best).
+
+### 11.3 Learning loop (`learn.py`)
+
+Daily after `learning.time`: every call in `decisions` is scored at 5 and 20 trading days (`call_scores`:
+stock return from the alert day's close, S&P 500 alongside, right/wrong). Once an Opus call (`opus` or
+`opus_agent`) has its 20-day score, Opus writes a one- or two-sentence lesson at effort `low` (`lessons`).
+The agent reads them through `past_calls`. `retire learn --show` prints hit rates and lessons.
+
+### 11.4 Weekly review (`review.py`)
+
+Friday after `weekly_review.time` (or the first tick after it that week): code computes this week's and last
+week's risk (volatility, beta, VaR/ES, drawdown, weights, sector weights, share of risk), Gemma writes a short
+note using only those numbers (checked), limits decide escalation, and the email includes the Opus usage line
+and the number of plans waiting.
+
+### 11.5 Opus usage and cost (`usage.py`)
+
+Every Anthropic call is logged in `api_usage`: input, output (thinking included), cache-write and cache-read
+tokens, and cost from `anthropic_pricing` in `config.yaml` (Opus 5.5: $4 input, $20 output, $5 / $8 cache
+writes (5 min / 1 h), $0.20 cache reads, per million tokens). Purposes: `decision` (one-shot calls, taken from
+their saved responses, which also covers calls made before tracking), `agent` (one row per turn), `lesson`.
+`retire usage [--days N | --month YYYY-MM]` prints totals; the weekly review and monthly recap carry a
+one-line summary.
+
+### 11.6 How much to sell (`sizing.py`)
+
+Opus decides SELL / TRIM / HOLD and picks a sizing method; the share counts come from code. Its `sizing` tool
+returns, for one holding, what each method would sell (by account, pro rata, whole shares) and the holding's
+weight, share of risk, sector weight and portfolio VaR afterwards. `submit_answer` names a method per sell/trim
+step; code replaces the step with that method's shares, and rejects an unknown method or one that sells nothing.
+
+| Method | Rule | Where it comes from |
+|---|---|---|
+| `cap_to_limit` | down to the single-holding limit (35%) | concentration caps in investment policies |
+| `sector_cap` | until the sector is under its limit (45%) | correlated positions treated as one bet |
+| `risk_budget` | until the holding carries at most 25% of portfolio risk | marginal contribution to risk budgeting |
+| `inverse_volatility` | down to its 1/volatility weight | naive risk parity / volatility-adjusted sizing |
+| `var_limit` | until portfolio 1-day 95% VaR is under 4% | VaR limits |
+| `tolerance_band` | back to a target weight once 20% (relative) above it; needs `sizing.target_weights` | threshold rebalancing (Daryanani; Vanguard) |
+| `scale_out_25/33/50` | a fixed fraction | staged exits when direction is unclear |
+| `exit` | everything | thesis broken |
+
+Kelly sizing was left out: it needs an expected return, and Opus's probabilities sit near 50%, which would make
+Kelly sizes mostly noise. Example (TEAM, Nov 6 alert, 100 shares): risk_budget 12, scale_out_25 25,
+scale_out_33 33, inverse_volatility 44, scale_out_50 50; cap_to_limit, sector_cap and var_limit 0 (not breached).

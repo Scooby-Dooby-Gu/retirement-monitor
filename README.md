@@ -76,6 +76,38 @@ cp portfolio.example.yaml portfolio.yaml   # your real holdings (git-ignored)
 - Backtest: alert before 4pm ET = sold at that day's close, later = next day's open. "Value added" is dollars
   saved versus holding, at today's share counts. Jev gives probabilities, not written reasoning.
 
+## Three tiers: code, Gemma, Opus
+
+```
+tier 1  code, every 15 min   prices, detector, risk numbers, limits
+tier 2  Gemma, each alert    news summary + event tags (earnings miss, guidance cut, downgrade, ...);
+        and weekly review    weekly note on what changed in the portfolio's risk
+tier 3  Opus, if escalated   looks things up with tools, proposes SELL / TRIM / HOLD and a plan; you approve
+```
+
+Escalation is decided in code (`config.yaml` `escalation`): a move of 8% or more (2 x the 4% alert
+threshold), a serious news tag, Gemma unsure, or a limit crossed (1-day VaR 4%, one holding 35%, one sector
+45%). Budget guards: $25 a month and 3 Opus reviews a day.
+
+```bash
+.venv/bin/python -m retire plans                    # Opus's plans waiting for your answer
+.venv/bin/python -m retire plans 3                  # one plan in full
+.venv/bin/python -m retire plans approve 3          # or reject; records your answer, never trades
+.venv/bin/python -m retire escalate --alert 4 --dry-run   # have Opus investigate a logged alert now
+.venv/bin/python -m retire weekly --dry-run         # the weekly risk review (Fridays 17:00 ET automatically)
+.venv/bin/python -m retire learn --show             # how past calls did at 5 and 20 days, and Opus's lessons
+.venv/bin/python -m retire usage                    # Opus tokens and cost: all time, by purpose, by month
+.venv/bin/python -m retire usage --month 2026-12
+```
+
+- Opus never picks share counts itself: it chooses a sizing method (risk budget, inverse volatility, a limit,
+  scale out by 1/4, 1/3 or 1/2, or exit) and code computes the shares. Methods and limits: `config.yaml` `sizing`.
+- The alert email goes out first, noting when Opus is taking a closer look; its plan follows in a second email.
+- Every Opus call is logged with its tokens and cost (prices in `config.yaml` `anthropic_pricing`). The
+  weekly review and the monthly recap include a one-line usage summary.
+- Set `SEC_CONTACT` in `.env` (e.g. `Your Name you@example.com`) so triage and Opus can read SEC filings.
+- Details: DESIGN.md section 11.
+
 ## Local model notes
 
 - `gemma4:12b-mlx` via Ollama (≥ 0.35 for MLX builds). Ollama's MLX engine doesn't support constrained

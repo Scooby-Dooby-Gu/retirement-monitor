@@ -1,0 +1,377 @@
+"""Tiers 2-3: escalation rules, the Opus tool loop (with a fake client), usage/cost, learning loop, weekly review."""
+import json
+from types import SimpleNamespace as NS
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from retire import agent, config, db, escalate, jobs, learn, notify, review, usage
+from retire.detector import Move
+
+
+@pytest.fixture
+def tmpdb(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "t.db")
+    monkeypatch.setattr(notify, "OUT_DIR", tmp_path)
+    usage.configure({})
+    return tmp_path
+
+
+def _closes(n=320, seed=1):
+    rng = np.random.default_rng(seed)
+    spy = rng.normal(0.0004, 0.01, n)
+    idx = pd.bdate_range("2025-09-01", periods=n)
+    data = {"SPY": spy, "QQQ": spy * 1.2, "IGV": spy * 1.1 + rng.normal(0, 0.004, n)}
+    for t, beta in [("AAA", 1.5), ("BBB", 0.7)]:
+        data[t] = beta * spy + rng.normal(0, 0.012, n)
+    return pd.DataFrame({k: 100 * np.cumprod(1 + v) for k, v in data.items()}, index=idx)
+
+
+def _settings(**esc):
+    raw = {"securities": {"AAA": {"name": "Aaa Corp", "benchmark": "IGV"}, "BBB": {"benchmark": "SPY"}},
+           "market_benchmarks": ["SPY", "QQQ"], "schedule": {"timezone": "America/New_York"},
+           "detector": {"min_abs_move_pct": 4.0, "z_threshold": 2.5, "beta_lookback_days": 250,
+                        "vol_lookback_days": 60, "realert_extra_pct": 5.0},
+           "triage": {"suppress_macro_with_confidence": ["high"]},
+           "llm": {"base_url": "http://127.0.0.1:9/v1", "model": "none", "timeout_seconds": 1},
+           "escalation": esc, "agent": {"max_turns": 4}}
+    pos = [config.Position("acct1", "Owner A", "AAA", 100, 8000), config.Position("acct2", "Owner B", "AAA", 50, 4000),
+           config.Position("acct2", "Owner B", "BBB", 40, 4000)]
+    return config.Settings(raw=raw, positions=pos, cash={"acct1": 0.0, "acct2": 0.0})
+
+
+def _move(raw=-9.0, ticker="AAA"):
+    return Move(ticker, "IGV", "2026-11-05", 50.0, raw, -1.0, 1.2, raw + 1.2, -5.0, True)
+
+
+USAGE = {"input_tokens": 1000, "output_tokens": 500, "cache_creation_input_tokens": 2000,
+         "cache_creation": {"ephemeral_5m_input_tokens": 2000, "ephemeral_1h_input_tokens": 0},
+         "cache_read_input_tokens": 10000}
+
+
+def _block(kind, **kw):
+    return NS(type=kind, **kw)
+
+
+ANSWER = {"decision": "TRIM", "p_lower": 0.62, "reasoning": "The miss looks real.", "key_facts": ["guidance cut"],
+          "plan": {"summary": "Trim AAA by a third.", "revisit_if": "the next quarter recovers",
+                   "steps": [{"ticker": "AAA", "action": "trim", "method": "scale_out_33", "why": "too big"}]}}
+
+
+class FakeClient:
+    """Plays back scripted turns and records what was sent."""
+
+    def __init__(self, turns):
+        self.turns, self.sent = list(turns), []
+        self.messages = self
+
+    def create(self, **kw):
+        self.sent.append(kw | {"messages": list(kw["messages"])})
+        blocks, stop = self.turns.pop(0)
+        return NS(content=blocks, stop_reason=stop, model="claude-opus-5-5", usage=dict(USAGE))
+
+
+# ---------------------------------------------------------------- usage
+
+def test_cost_uses_all_four_token_buckets(tmpdb):
+    t = usage.tokens(USAGE)
+    assert t == {"input_tokens": 1000, "output_tokens": 500, "cache_write_5m": 2000, "cache_write_1h": 0,
+                 "cache_read_tokens": 10000}
+    # 1000*4 + 500*20 + 2000*5 + 10000*0.2 = 26,000 per million
+    assert usage.cost("claude-opus-5-5", t) == pytest.approx(0.026)
+    usage.configure({"anthropic_pricing": {"claude-opus-5-5": {"input": 1, "output": 1, "cache_read": 0}}})
+    assert usage.cost("claude-opus-5-5", t) == pytest.approx((1000 + 500 + 2000 * 1.25) / 1e6)
+
+
+def test_usage_record_dedupes_and_sums(tmpdb):
+    assert usage.record("claude-opus-5-5", USAGE, "agent", ref="agent:1:turn1") == pytest.approx(0.026)
+    usage.record("claude-opus-5-5", USAGE, "agent", ref="agent:1:turn1")          # same ref: not counted twice
+    usage.record("claude-opus-5-5", USAGE, "lesson", ref="lesson:9")
+    t = usage.totals()
+    assert t["calls"] == 2 and t["cost_usd"] == pytest.approx(0.052) and t["agent_runs"] == 1
+    assert set(t["by_purpose"]) == {"agent", "lesson"}
+    line = usage.summary_line(days=7)
+    assert "2 calls" in line and "$0.05" in line and "1 deeper review" in line
+
+
+def test_past_decisions_are_imported_from_saved_responses(tmpdb):
+    with db.connect() as conn:
+        aid = db.save_alert(conn, "2026-11-05", "AAA", -9, -8, -5, True, None)
+        db.save_decision(conn, {"alert_id": aid, "model": "opus", "model_id": "claude-opus-5-5", "decision": "SELL",
+                                "p_sell": 0.6, "mode": "backfill", "raw": json.dumps({"usage": USAGE})})
+        db.save_decision(conn, {"alert_id": aid, "model": "jev", "model_id": "typesafe/jev-1.14", "decision": "HOLD",
+                                "p_sell": 0.4, "mode": "backfill", "raw": "{}"})
+    assert usage.sync_decisions() == 1
+    assert usage.sync_decisions() == 0
+    assert usage.totals()["by_purpose"]["decision"]["calls"] == 1
+
+
+# ---------------------------------------------------------------- escalation rules
+
+def test_alert_escalation_rules():
+    s = _settings()
+    calm = {"llm": {"confidence": "high", "catalyst_type": "product", "event_tags": ["product_news"],
+                    "explains_move": True}}
+    assert escalate.alert_reasons(s, _move(-5.0), calm, {"weight": 10}) == []
+    assert "big move" in escalate.alert_reasons(s, _move(-8.0), calm, {"weight": 10})[0]
+    bad = {"llm": calm["llm"] | {"event_tags": ["guidance_cut", "product_news"]}}
+    assert escalate.alert_reasons(s, _move(-5.0), bad, {"weight": 10}) == ["news event: guidance cut"]
+    assert escalate.alert_reasons(s, _move(-5.0), {"llm": None}, {"weight": 10}) == ["Gemma couldn't summarise the news"]
+    unsure = {"llm": calm["llm"] | {"explains_move": False}}
+    assert "doesn't explain" in escalate.alert_reasons(s, _move(-5.0), unsure, {"weight": 10})[0]
+    assert "40% of the portfolio" in escalate.alert_reasons(s, _move(-5.0), calm, {"weight": 40})[0]
+    assert escalate.alert_reasons(_settings(enabled=False), _move(-20.0), {"llm": None}, {"weight": 90}) == []
+
+
+def test_budget_block(tmpdb):
+    s = _settings(monthly_budget_usd=0.03, max_agent_runs_per_day=1)
+    assert escalate.budget_block(s) is None
+    with db.connect() as conn:
+        db.save_escalation(conn, "alert", 1, ["x"], "ran")
+    assert "daily cap" in escalate.budget_block(s)
+    usage.record("claude-opus-5-5", USAGE, "agent", ref="a:1")
+    usage.record("claude-opus-5-5", USAGE, "agent", ref="a:2")
+    assert "monthly Opus budget" in escalate.budget_block(s)
+
+
+def test_portfolio_limits():
+    s = _settings(max_holding_weight_pct=50, max_sector_weight_pct=60, max_var_1d_pct=0.1)
+    rep = __import__("retire.analytics", fromlist=["x"]).risk_report(s, _closes())
+    reasons, _ = escalate.portfolio_reasons(s, rep)
+    assert any("VaR" in r for r in reasons) and any("AAA is" in r for r in reasons)
+    assert any("software" in r for r in reasons)
+
+
+# ---------------------------------------------------------------- the Opus tool loop
+
+def _alert(tmpdb, raw=-9.0):
+    tri = {"llm": {"headline": "Aaa cuts outlook", "summary": "s", "catalyst_type": "guidance", "confidence": "high",
+                   "event_tags": ["guidance_cut"]}, "items": [{"kind": "headline", "title": "Aaa cuts outlook",
+                                                               "source": "X", "published": "2026-11-05", "summary": ""}]}
+    with db.connect() as conn:
+        aid = db.save_alert(conn, "2026-06-10", "AAA", raw, raw + 1, -5, True, tri)
+        return db.get_alert(conn, aid)
+
+
+def test_agent_investigates_then_submits_plan(tmpdb):
+    s, closes = _settings(), _closes()
+    alert = _alert(tmpdb)
+    fake = FakeClient([
+        ([_block("thinking", thinking=""),
+          _block("tool_use", id="t1", name="past_calls", input={"ticker": "AAA"}),
+          _block("tool_use", id="t2", name="price_history", input={"ticker": "AAA", "days": 10}),
+          _block("tool_use", id="t3", name="portfolio_risk", input={}),
+          _block("tool_use", id="t4", name="price_history", input={"ticker": "ZZZ", "days": 10})], "tool_use"),
+        ([_block("tool_use", id="t5", name="submit_answer", input=ANSWER)], "tool_use"),
+    ])
+    out = agent.review_alert(s, alert, closes, ["big move"], mode="backfill", client=fake)
+    assert out["answer"].decision == "TRIM" and out["turns"] == 2
+    assert out["cost_usd"] == pytest.approx(0.052)
+    # Tool results went back in one user message; the unknown symbol came back as an error, not a crash.
+    results = fake.sent[1]["messages"][-1]["content"]
+    assert [r["tool_use_id"] for r in results] == ["t1", "t2", "t3", "t4"]
+    assert results[3]["is_error"] and "unknown symbol" in results[3]["content"]
+    # Backfill: no prices from the alert day on.
+    hist = json.loads(results[1]["content"])
+    assert hist["rows"][-1]["date"] < "2026-06-10"
+    # Account owners never go to the API by name.
+    risk = json.loads(results[2]["content"])
+    assert risk["holdings"][0]["shares_by_account"] in ({"A": 100, "B": 50}, {"B": 40})
+    assert "Owner A" not in json.dumps(fake.sent[0]["messages"]) + json.dumps(results)
+    assert fake.sent[0]["output_config"] == {"effort": "high"} and fake.sent[0]["thinking"] == {"type": "adaptive"}
+    with db.connect() as conn:
+        plan = db.get_plan(conn, out["plan_id"])
+        dec = db.decisions_for(conn, alert["id"])["opus_agent"]
+        u = conn.execute("SELECT purpose, ref, alert_id FROM api_usage").fetchall()
+    assert plan["status"] == "pending" and plan["decision"] == "TRIM"
+    assert dec["decision"] == "SELL" and dec["p_sell"] == 0.62
+    assert len(u) == 2 and all(r["purpose"] == "agent" and r["alert_id"] == alert["id"] for r in u)
+    p = agent.plan_for_email(s, plan)
+    assert p["plan"]["steps"][0]["account_name"] == "Owner A"
+    html = notify.render("plan.html", p=p, title="t", when="d")
+    assert "plans approve" in html and "Owner A" in html and "$0.05" in html
+
+
+def test_agent_retries_bad_answer_and_nudges_text(tmpdb):
+    s, closes = _settings(), _closes()
+    bad = ANSWER | {"p_lower": 3}
+    fake = FakeClient([
+        ([_block("text", text="I think HOLD.")], "end_turn"),
+        ([_block("tool_use", id="a", name="submit_answer", input=bad)], "tool_use"),
+        ([_block("tool_use", id="b", name="submit_answer", input=ANSWER)], "tool_use"),
+    ])
+    out = agent.review_alert(s, _alert(tmpdb), closes, ["x"], mode="backfill", client=fake)
+    assert out["turns"] == 3
+    assert fake.sent[1]["messages"][-1]["content"].startswith("Please call submit_answer")
+    assert fake.sent[2]["messages"][-1]["content"][0]["is_error"]
+
+
+def test_agent_failure_is_logged_not_raised(tmpdb):
+    s, closes = _settings(), _closes()
+    alert = _alert(tmpdb)
+    fake = FakeClient([([_block("text", text="")], "refusal")])
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(agent, "investigate", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+        res = jobs.escalate_alert(s, alert["id"], ["big move"], closes, dry_run=True)
+    assert res.startswith("failed") and fake.turns
+    with db.connect() as conn:
+        assert conn.execute("SELECT status FROM escalations").fetchone()["status"] == "failed"
+    assert jobs.escalate_alert(s, alert["id"], [], closes) is None
+
+
+def test_escalate_alert_emails_plan(tmpdb):
+    s, closes = _settings(), _closes()
+    alert = _alert(tmpdb)
+    fake = FakeClient([([_block("tool_use", id="x", name="submit_answer", input=ANSWER)], "tool_use")])
+    orig = agent.investigate
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(agent, "investigate", lambda *a, **k: orig(*a, **(k | {"client": fake})))
+        res = jobs.escalate_alert(s, alert["id"], ["big move"], closes, dry_run=True, mode="backfill")
+    assert res.startswith("plan #1 TRIM ($0.03)") and "written to" in res
+    assert list(tmpdb.glob("*plan-1*.html"))
+
+
+# ---------------------------------------------------------------- learning loop
+
+def test_scores_and_lessons(tmpdb):
+    s, closes = _settings(), _closes()
+    d = closes.index[200].strftime("%Y-%m-%d")
+    with db.connect() as conn:
+        aid = db.save_alert(conn, d, "AAA", -9, -8, -5, True, None)
+        db.save_decision(conn, {"alert_id": aid, "model": "opus", "decision": "SELL", "p_sell": 0.7,
+                                "reasoning": "r", "mode": "live"})
+        db.save_decision(conn, {"alert_id": aid, "model": "jev", "decision": "HOLD", "p_sell": 0.3, "mode": "live"})
+    assert learn.score_calls(closes) == 4
+    assert learn.score_calls(closes) == 0
+    px = closes["AAA"]
+    r20 = (px.iloc[220] / px.iloc[200] - 1) * 100
+    with db.connect() as conn:
+        sc = {(r["decision_id"], r["horizon"]): r for r in conn.execute("SELECT * FROM call_scores")}
+    assert sc[(1, 20)]["stock_pct"] == pytest.approx(r20) and sc[(1, 20)]["correct"] == (r20 < 0)
+    assert sc[(2, 20)]["correct"] == (r20 >= 0)
+    fake = FakeClient([([_block("text", text='{"lesson": "Guidance cuts tend to linger."}')], "end_turn")])
+    assert learn.write_lessons(s, client=fake) == 1          # only the Opus call gets a lesson
+    assert learn.write_lessons(s, client=fake) == 0
+    assert fake.sent[0]["output_config"]["effort"] == "low"
+    with db.connect() as conn:
+        assert db.recent_lessons(conn)[0]["text"] == "Guidance cuts tend to linger."
+        assert conn.execute("SELECT purpose FROM api_usage").fetchone()["purpose"] == "lesson"
+    box = agent.Toolbox(s, closes)
+    pc = box.past_calls("AAA")
+    assert pc["lessons"][0]["lesson"].startswith("Guidance") and "right_after_20d" in pc["calls"][0]
+
+
+# ---------------------------------------------------------------- weekly review
+
+def test_weekly_review_within_limits(tmpdb):
+    s = _settings(max_holding_weight_pct=99, max_sector_weight_pct=99)
+    res = jobs.run_weekly(s, dry_run=True, closes=_closes())
+    assert res["reasons"] == [] and res["plan"] is None and res["llm_error"]   # Gemma unreachable: numbers still go out
+    html = next(tmpdb.glob("*weekly*.html")).read_text()
+    assert "Risk within your limits" in html and "Opus API use in the last 7 days: none" in html
+
+
+def test_weekly_review_escalates_and_includes_usage(tmpdb):
+    s = _settings(max_holding_weight_pct=50)
+    fake = FakeClient([([_block("tool_use", id="x", name="submit_answer", input=ANSWER)], "tool_use")])
+    res = jobs.run_weekly(s, dry_run=True, closes=_closes(), client=fake)
+    assert res["plan"] == 1 and any("AAA is" in r for r in res["reasons"])
+    assert "WEEKLY RISK REVIEW" in fake.sent[0]["messages"][0]["content"]
+    html = next(tmpdb.glob("*weekly*.html")).read_text()
+    assert "A risk limit was crossed" in html and "Trim AAA by a third" in html and "1 call" in html
+
+
+def test_weekly_note_number_check():
+    facts = review.facts_text({"var": "2.9%", "holdings": [], "x": {"a": "30.1%"}})
+    chk = review._check(facts)
+    assert chk(review.WeeklyNote(summary="VaR is 2.9% and A is 30.1%.", flags=[])) is None
+    assert "not in the FACTS" in chk(review.WeeklyNote(summary="VaR rose to 3.4%.", flags=[]))
+
+
+def test_live_check_escalates_after_the_alert_email(tmpdb, monkeypatch):
+    """The real alert path: alert email (with the Opus note) first, then the plan email."""
+    from retire import decide, detector, portfolio, triage
+    s = _settings()
+    closes = _closes()
+    move = _move(-9.0)
+    tri = {"llm": {"headline": "Aaa cuts outlook", "summary": "s", "catalyst_type": "guidance", "company_specific": True,
+                   "confidence": "high", "event_tags": ["guidance_cut"], "explains_move": True}, "sources": [], "items": []}
+    monkeypatch.setattr(detector, "analyze", lambda *a, **k: move if a[1] == "AAA" else None)
+    monkeypatch.setattr(triage, "triage", lambda *a, **k: tri)
+    monkeypatch.setattr(decide, "enabled", lambda s: False)
+    sent = []
+    monkeypatch.setattr(notify, "deliver", lambda subject, html, kind, dry_run=False: sent.append((subject, html)) or "sent")
+    fake = FakeClient([([_block("tool_use", id="x", name="submit_answer", input=ANSWER)], "tool_use")])
+    orig = agent.investigate
+    monkeypatch.setattr(agent, "investigate", lambda *a, **k: orig(*a, **(k | {"client": fake})))
+    snap = portfolio.snapshot(s, closes)
+    summary = {"moves": [], "alerts": [], "errors": []}
+    jobs._check_one(s, "AAA", closes, {h["ticker"]: h for h in snap["holdings"]}, snap, summary, [], False)
+    assert [x[0] for x in sent] == ["AAA -9.0% today: Aaa cuts outlook",
+                                    "AAA: Opus proposes TRIM (plan #1, needs your OK)"]
+    assert "Sent to Claude Opus for a closer look" in sent[0][1] and "guidance cut" in sent[0][1]
+    assert summary["escalations"][0]["result"].startswith("plan #1 TRIM")
+    with db.connect() as conn:
+        e = conn.execute("SELECT * FROM escalations").fetchone()
+    assert e["status"] == "ran" and json.loads(e["reasons"]) == ["big move: -9.0% (escalates at 8% or more)",
+                                                                  "news event: guidance cut",
+                                                                  "AAA is 69% of the portfolio (limit 35%)"]
+
+
+def test_plans_command_parses_number_and_actions(tmpdb, capsys, monkeypatch):
+    from retire import cli
+    s = _settings()
+    with db.connect() as conn:
+        db.save_plan(conn, "alert", None, "AAA", "TRIM", 0.6, ANSWER | {"reasons": ["x"], "accounts": {"A": "acct1"}}, [])
+    for argv in (["plans"], ["plans", "1"], ["plans", "list", "--all"]):
+        a = cli.argparse.Namespace(words=argv[1:2] if argv[1:2] != ["--all"] else [], all="--all" in argv, note=None)
+        if argv == ["plans", "list", "--all"]:
+            a.words = ["list"]
+        cli.cmd_plans(s, a)
+    out = capsys.readouterr().out
+    assert out.count("#1 ") == 3 and "Revisit if" in out
+    cli.cmd_plans(s, cli.argparse.Namespace(words=["approve", "1"], all=False, note="ok"))
+    with db.connect() as conn:
+        assert db.get_plan(conn, 1)["status"] == "approved"
+
+
+# ---------------------------------------------------------------- sizing methods
+
+def test_sizing_methods_meet_their_rules_with_fewest_shares():
+    from retire import sizing
+    s = _settings(max_holding_weight_pct=50, max_sector_weight_pct=55, max_var_1d_pct=1.0)
+    s.raw["sizing"] = {"max_risk_share_pct": 60, "target_weights": {"AAA": 40}}
+    c = sizing.candidates(s, _closes(), "AAA", alias={"acct1": "A", "acct2": "B"})
+    m = c["methods"]
+    assert c["now"]["weight_pct"] > 60
+    b = sizing.Book(s, _closes())
+    for name, key, cap in [("cap_to_limit", "weight_pct", 50), ("sector_cap", "sector_weight_pct", 55),
+                           ("risk_budget", "share_of_risk_pct", 60), ("var_limit", "portfolio_var95_1d_pct", 1.0),
+                           ("tolerance_band", "weight_pct", 40)]:
+        n = m[name]["shares_to_sell"]
+        assert 0 < n <= 150, name
+        assert m[name]["after"][key] <= cap + 0.05, name
+        assert b.metrics("AAA", n - 1)[key] > cap, name                 # one share fewer would not be enough
+        assert sum(m[name]["by_account"].values()) == n
+    assert m["scale_out_33"]["by_account"] == {"A": 33, "B": 17} and m["exit"]["shares_to_sell"] == 150
+    assert m["inverse_volatility"]["after"]["weight_pct"] < c["now"]["weight_pct"]
+
+
+def test_opus_cannot_invent_share_counts(tmpdb):
+    s, closes = _settings(max_holding_weight_pct=99), _closes()
+    zero = ANSWER | {"plan": ANSWER["plan"] | {"steps": [{"ticker": "AAA", "action": "trim", "method": "cap_to_limit",
+                                                          "why": "w"}]}}
+    made_up = ANSWER | {"plan": ANSWER["plan"] | {"steps": [{"ticker": "AAA", "action": "trim", "method": "gut_feel",
+                                                             "why": "w"}]}}
+    fake = FakeClient([
+        ([_block("tool_use", id="a", name="submit_answer", input=zero)], "tool_use"),
+        ([_block("tool_use", id="b", name="submit_answer", input=made_up)], "tool_use"),
+        ([_block("tool_use", id="c", name="submit_answer", input=ANSWER)], "tool_use"),
+    ])
+    out = agent.review_alert(s, _alert(tmpdb), closes, ["x"], mode="backfill", client=fake)
+    errs = [m["messages"][-1]["content"][0] for m in fake.sent[1:]]
+    assert "sells 0 shares" in errs[0]["content"] and "not one of" in errs[1]["content"]
+    steps = out["answer"].plan.steps
+    assert [(x.account, x.shares, x.method) for x in steps] == [("A", 33.0, "scale_out_33"), ("B", 17.0, "scale_out_33")]
+    assert "AAA" in out["plan"]["sizing"]
