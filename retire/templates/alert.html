@@ -54,13 +54,13 @@
 
 {% if calls %}
 <tr><td style="padding:8px 24px 16px 24px;">
-<div style="font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:#6b6760;margin-bottom:6px;">What the AI models suggest</div>
+<div style="font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:#6b6760;margin-bottom:6px;">Two calls: a momentum rule and Claude Opus</div>
 {% for c in calls %}
   <div style="font-size:14px;line-height:1.5;margin-bottom:10px;padding:10px;background:#faf9f6;border-radius:8px;">
   {% if c.decision %}
     <strong>{{ c.display }}:</strong>
     <span style="font-weight:650;color:{{ '#cf222e' if c.decision == 'SELL' else '#1a7f37' }};">{{ c.decision }}</span>
-    <span style="font-size:12px;color:#6b6760;">· {{ '%.0f' % (c.p_sell * 100) }}% chance it's lower in a month</span>
+    {% if not (c.model_id or '').startswith('rule:') %}<span style="font-size:12px;color:#6b6760;">· {{ '%.0f' % (c.p_sell * 100) }}% chance it's lower in a month</span>{% endif %}
     {% if c.model != 'jev' %}<div style="font-size:13px;color:#3d3a35;margin-top:4px;">{{ c.reasoning }}</div>
     {% else %}<div style="font-size:12px;color:#8a857c;margin-top:2px;">Jev gives a call and odds, but no reasons.</div>{% endif %}
   {% else %}

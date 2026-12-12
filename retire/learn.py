@@ -15,7 +15,7 @@ import time
 
 import pandas as pd
 
-from . import db, usage
+from . import db, news_prior, usage
 from .config import Settings, env
 
 log = logging.getLogger(__name__)
@@ -119,8 +119,9 @@ def write_lessons(settings: Settings, client=None, limit: int = 10) -> int:
 
 def run(settings: Settings, closes: pd.DataFrame, client=None) -> dict:
     """Daily job: score what's due, then write lessons. Never raises."""
-    out = {"scored": 0, "lessons": 0}
+    out = {"news_prior_added": 0, "scored": 0, "lessons": 0}
     try:
+        out["news_prior_added"] = news_prior.backfill()
         out["scored"] = score_calls(closes)
         out["lessons"] = write_lessons(settings, client=client)
     except Exception as exc:  # noqa: BLE001

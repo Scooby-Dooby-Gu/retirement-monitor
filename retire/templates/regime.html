@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+{% macro pct(x) %}{{ '—' if x is none else ('%+.1f%%' % (x * 100)) }}{% endmacro %}
+{% macro onoff(v) %}{% if v is none %}<span style="color:#8a857c;">not enough history</span>{% elif v %}<b style="color:#1a7f37;">on</b>{% else %}<b style="color:#cf222e;">off</b>{% endif %}{% endmacro %}
+{% block kicker %}{% if kind == 'regime' %}Market regime · monthly check{% else %}Buy-back signal{% endif %} · {{ when }}{% endblock %}
+{% block title %}{% if kind == 'regime' %}Hold {{ '%d' % (r.exposure * 100) }}% of your normal stock exposure{% else %}{{ s.ticker }} closed back above its 50-day average{% endif %}{% endblock %}
+{% block body %}
+{% if kind == 'regime' %}
+<tr><td style="padding:12px 24px 4px 24px;font-size:14px;line-height:1.55;">
+{% if first %}This is the first monthly check, so there is no change to act on yet; it sets the starting point.
+{% elif changed %}<b>Changed from {{ '%d' % (r.previous * 100) }}% to {{ '%d' % (r.exposure * 100) }}%.</b>
+{% if r.exposure < r.previous %}The market's trend has weakened, so the rule trims every holding by the same share.{% else %}The market's trend has recovered, so the rule buys back what it trimmed.{% endif %}
+{% else %}No change from last month ({{ '%d' % (r.exposure * 100) }}%). Nothing to do.{% endif %}
+</td></tr>
+<tr><td style="padding:8px 24px 4px 24px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="font-size:13px;border-collapse:collapse;">
+<tr><td style="padding:6px 4px;border-bottom:1px solid #f1eee8;">S&amp;P 500 12-month return vs T-bills (Antonacci)</td>
+    <td style="padding:6px 4px;border-bottom:1px solid #f1eee8;text-align:right;">{{ pct(r.return_12m) }} vs {{ pct(r.tbill_12m) }}</td>
+    <td style="padding:6px 4px;border-bottom:1px solid #f1eee8;text-align:right;">{{ onoff(r.abs_momentum) }}</td></tr>
+<tr><td style="padding:6px 4px;border-bottom:1px solid #f1eee8;">S&amp;P 500 vs its 10-month average (Faber)</td>
+    <td style="padding:6px 4px;border-bottom:1px solid #f1eee8;text-align:right;">${{ '%.2f' % r.price }} vs {{ ('$%.2f' % r.sma) if r.sma else '—' }}</td>
+    <td style="padding:6px 4px;border-bottom:1px solid #f1eee8;text-align:right;">{{ onoff(r.above_sma) }}</td></tr>
+</table>
+<p style="margin:8px 0 0 0;font-size:12px;color:#8a857c;">Both on: 100%. One on: 75%. Both off: 50% (never lower; the 50-day alert rule handles company-specific news). Month-end close of {{ r.as_of }}.</p>
+</td></tr>
+{% if trades %}
+<tr><td style="padding:12px 24px 4px 24px;font-size:15px;font-weight:650;">Share changes ({{ 'sell' if r.exposure < r.previous else 'buy' }} to reach {{ '%d' % (r.exposure * 100) }}%)</td></tr>
+<tr><td style="padding:0 24px 8px 24px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="font-size:13px;border-collapse:collapse;">
+<tr style="color:#6b6760;text-align:left;">
+  <th style="padding:6px 4px;border-bottom:1px solid #e4e0d8;">Account</th>
+  <th style="padding:6px 4px;border-bottom:1px solid #e4e0d8;">Ticker</th>
+  <th style="padding:6px 4px;border-bottom:1px solid #e4e0d8;text-align:right;">Held</th>
+  <th style="padding:6px 4px;border-bottom:1px solid #e4e0d8;text-align:right;">Change</th>
+  <th style="padding:6px 4px;border-bottom:1px solid #e4e0d8;text-align:right;">About</th>
+</tr>
+{% for t in trades %}
+<tr>
+  <td style="padding:6px 4px;border-bottom:1px solid #f1eee8;">{{ t.owner }}</td>
+  <td style="padding:6px 4px;border-bottom:1px solid #f1eee8;font-weight:600;">{{ t.ticker }}</td>
+  <td style="padding:6px 4px;border-bottom:1px solid #f1eee8;text-align:right;">{{ '%g' % t.qty }}</td>
+  <td style="padding:6px 4px;border-bottom:1px solid #f1eee8;text-align:right;font-weight:650;color:{{ '#1a7f37' if t.delta > 0 else '#cf222e' }};">{{ '%+d' % t.delta }} sh</td>
+  <td style="padding:6px 4px;border-bottom:1px solid #f1eee8;text-align:right;">${{ '{:,.0f}'.format(t.value | abs) }}</td>
+</tr>
+{% endfor %}
+</table>
+<p style="margin:8px 0 0 0;font-size:12px;color:#8a857c;">Every holding scaled by the same ratio, from the share counts in portfolio.yaml at the latest close, rounded down. Update portfolio.yaml after you trade.</p>
+</td></tr>
+{% endif %}
+<tr><td style="padding:8px 24px 12px 24px;font-size:12px;line-height:1.5;color:#8a857c;">
+Why: in a 2000–2026 backtest of today's holdings, pairing this monthly check with the 50-day alert rule cut the worst drop from −63% (buy and hold) to −36%. The drawdown gain was statistically solid; the return difference was not. Based on Antonacci (2014), Faber (2007) and Hurst, Ooi &amp; Pedersen (2017).
+</td></tr>
+{% else %}
+<tr><td style="padding:12px 24px 4px 24px;font-size:14px;line-height:1.55;">
+The 50-day alert rule said <b>SELL {{ s.ticker }}</b> on {{ s.sell_date }}. It closed at <b>${{ '%.2f' % s.price }}</b> on {{ s.date }}, above its 50-day average of ${{ '%.2f' % s.ma50 }}, for the first time since. If you sold, this is the rule's signal to buy back.
+</td></tr>
+{% if held %}
+<tr><td style="padding:4px 24px 8px 24px;font-size:13px;color:#6b6760;">portfolio.yaml still shows: {% for p in held %}{{ p.owner }} {{ '%g' % p.qty }} sh{{ ', ' if not loop.last }}{% endfor %}.</td></tr>
+{% endif %}
+<tr><td style="padding:8px 24px 12px 24px;font-size:12px;line-height:1.5;color:#8a857c;">
+The backtest of the 50-day rule assumed exactly this buy-back; without one, a sold stock that recovers stays sold (Kaminski &amp; Lo 2014).
+</td></tr>
+{% endif %}
+{% endblock %}

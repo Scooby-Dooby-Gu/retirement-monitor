@@ -2,7 +2,7 @@
 
 Keeps the two account owners (Owner A and Owner B) up to date on the retirement accounts without logging in to the broker.
 
-- **Swing alerts:** checks at 10:30, 13:00 and 16:15 ET on trading days. Emails only when a holding moves
+- **Swing alerts:** checks every 15 minutes from 9:45 to 3:45 ET, plus 4:15, on trading days. Emails only when a holding moves
   sharply *relative to its sector* (so macro/sector days stay quiet), with a news summary from local Gemma.
 - **Monthly recap:** on the 1st, the previous month's performance vs. S&P 500 / Nasdaq, with a short narrative.
 
@@ -48,12 +48,20 @@ cp portfolio.example.yaml portfolio.yaml   # your real holdings (git-ignored)
 .venv/bin/python -m pytest -q
 ```
 
+## Momentum rule and the second opinion
+
+Every alert email shows two calls: the **momentum rule** (`retire/momentum.py`: SELL a drop when the price is
+below its 50-day average, otherwise HOLD; free) and **Claude Opus**. Gemini, Jev and GPT-6.3 Astra (via
+OpenRouter, `provider: openrouter_chat`) are set `live: false`, so they only run in backtests. Live calls are scored
+at 5 and 20 trading days by the learning loop (`retire learn --show`). Backtests use `retire evalset` (historical
+alerts, no news) and count a repeat SELL of a stock already sold as no trade.
+
 ## Risk, price history and model backtest
 
 ```bash
 .venv/bin/python -m retire prices --csv      # daily open/high/low/close since 2026-09-30 -> ohlc table (+ data/prices_ohlc.csv)
 .venv/bin/python -m retire risk              # volatility, beta, 95% VaR/CVaR, drawdown, risk contribution
-.venv/bin/python -m retire decide            # ask Opus 5.5, Gemini 4 Neon and Jev for SELL/HOLD on every alert
+.venv/bin/python -m retire decide            # ask the live models (momentum rule + Opus) for SELL/HOLD on every alert
 .venv/bin/python -m retire decide --show     # read the logged decisions and reasoning
 .venv/bin/python -m retire backtest          # score them at 1, 5 and 20 trading days and rank the models
 ```

@@ -254,7 +254,7 @@ flag  ⇔  |z| ≥ 2.5  AND  |r_s| ≥ 4%
 ### 6.2 Scheduling (`retire tick`)
 
 `launchd` runs `tick` every 15 minutes. `tick` works out what's due from the run log:
-- **Swing checks** at 10:30, 13:00 and 16:15 ET on weekdays. A missed check runs if the Mac wakes within 4 hours of its slot. If the market is closed that day, the run is recorded as `market_closed`.
+- **Swing checks** every 15 minutes from 09:45 to 15:45 ET, plus 16:15, on weekdays (config schedule.check_times). A missed check runs if the Mac wakes within 4 hours of its slot. If the market is closed that day, the run is recorded as `market_closed`.
 - **The recap** runs once the 1st at 08:00 ET has passed and the previous month's recap hasn't been sent. It catches up after sleep.
 - **Errors** go into the run log. A "needs attention" email is sent at most once per day, and the next tick retries.
 
@@ -510,7 +510,7 @@ flowchart TB
     subgraph Mac["Owner's Mac (Apple M5, 24 GB)"]
         LD["launchd<br/>every 15 min"] --> TICK["retire tick<br/>(what's due?)"]
 
-        TICK -->|"10:30 / 13:00 / 16:15 ET"| CHECK["run_check()"]
+        TICK -->|"every 15 min, 09:45-16:15 ET"| CHECK["run_check()"]
         TICK -->|"1st, 08:00 ET"| RECAP["run_recap()"]
 
         subgraph Det["Deterministic pipeline (code)"]

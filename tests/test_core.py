@@ -58,3 +58,15 @@ def test_formatting():
     assert fmt.pct(1.234) == "+1.2%"
     assert fmt.signed_money(-1234.5) == "-$1,234"
     assert fmt.numbers_in("$1,234 and +4.9%") == {"1234", "4.9"}
+
+
+def test_finnhub_overlay_uses_only_todays_quotes():
+    from retire import market
+    idx = pd.bdate_range("2026-12-07", periods=4)          # Mon Dec 7 .. Thu Dec 10
+    c = pd.DataFrame({"A": [1.0, 2, 3, 4], "B": [5.0, 6, 7, 8]}, index=idx)
+    ny = lambda s: pd.Timestamp(s, tz="America/New_York")  # noqa: E731
+    o = market.overlay_live(c, {"A": (ny("2026-12-11 10:15"), 9.0)}, today=pd.Timestamp("2026-12-11"))
+    assert o.loc["2026-12-11", "A"] == 9.0 and o.loc["2026-12-11", "B"] == 8.0   # B: no quote, flat day
+    same_day = market.overlay_live(c, {"A": (ny("2026-12-10 11:00"), 4.5)}, today=pd.Timestamp("2026-12-10"))
+    assert same_day.loc["2026-12-10", "A"] == 4.5 and len(same_day) == 4
+    assert market.overlay_live(c, {"A": (ny("2026-12-10 16:00"), 9.0)}, today=pd.Timestamp("2026-12-12")).equals(c)
