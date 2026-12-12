@@ -18,6 +18,7 @@ import math
 import time
 from typing import Literal
 
+import httpx
 import pandas as pd
 from pydantic import BaseModel, Field, ValidationError
 
@@ -293,7 +294,8 @@ class Toolbox:
             t = self._holding(t)
         with db.connect() as conn:
             sql = ("SELECT d.id, d.model, d.decision, d.p_sell, d.reasoning, a.date, a.ticker, a.raw_pct FROM decisions d"
-                   " JOIN alerts a ON a.id = d.alert_id WHERE d.decision IS NOT NULL AND d.model IN ('opus', 'opus_agent', 'jev')")
+                   " JOIN alerts a ON a.id = d.alert_id WHERE d.decision IS NOT NULL"
+                   " AND (d.model IN ('opus', 'opus_agent', 'jev') OR d.model LIKE 'agent\\_%' ESCAPE '\\')")
             args: list = []
             if t != "ALL":
                 sql += " AND a.ticker = ?"
@@ -319,7 +321,9 @@ class Toolbox:
             lessons = [{"ticker": x["ticker"], "written": x["created_at"][:10], "lesson": x["text"]}
                        for x in db.recent_lessons(conn, None if t == "ALL" else t, 8)
                        if not self.cutoff or x["created_at"][:10] < self.cutoff]
-        scored = [c for c in calls if c["model"] in ("opus", "opus_agent") and "right_after_20d" in c]
+        me = label(self.s)
+        mine = ("opus", "opus_agent") if me == "opus_agent" else (me,)
+        scored = [c for c in calls if c["model"] in mine and "right_after_20d" in c]
         hit = (sum(c["right_after_20d"] for c in scored) / len(scored)) if scored else None
         return {"your_hit_rate_20d": _r(hit, 2) if hit is not None else "no scored calls yet",
                 "scored_calls": len(scored), "calls": calls, "lessons": lessons}
@@ -413,70 +417,194 @@ def weekly_brief(review: dict, reasons: list[str]) -> str:
 # The loop
 # --------------------------------------------------------------------------------------------
 
-def investigate(settings: Settings, brief: str, toolbox: Toolbox, *, run_ref: str, alert_id=None,
-                client=None) -> dict:
-    """Run Opus with tools until it submits an answer. Returns {answer, tool_log, cost_usd, turns, seconds}.
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 
-    Raises RuntimeError on refusal, a missing key, or no answer within max_turns.
-    """
+
+def label(settings: Settings) -> str:
+    """The agent's name in `decisions` and the backtest: opus_agent for Claude, agent_<model> for any other."""
     c = cfg(settings)
-    if client is None:
-        if not env("ANTHROPIC_API_KEY"):
-            raise RuntimeError("ANTHROPIC_API_KEY is not set in .env")
-        import anthropic
-        client = anthropic.Anthropic(api_key=env("ANTHROPIC_API_KEY"), timeout=c["timeout_seconds"])
-    messages: list[dict] = [{"role": "user", "content": brief}]
-    total, t_start = 0.0, time.monotonic()
-    logged = 0   # tool calls already recorded in a turn's log entry
-    for turn in range(1, c["max_turns"] + 1):
-        t0 = time.monotonic()
-        body = dict(model=c["model"], max_tokens=16000, system=SYSTEM, tools=TOOLS, messages=messages,
+    if c.get("label"):
+        return c["label"]
+    if c.get("provider", "anthropic") == "anthropic":
+        return "opus_agent"
+    return "agent_" + c["model"].split("/")[-1]
+
+
+NAMES = {"claude-opus": ("Claude Opus", "Opus"), "gemini-4-neon": ("Gemini 4 Neon", "Neon"),
+         "gpt-6.3-astra": ("GPT-6.3 Astra", "Astra"), "claude-sonnet": ("Claude Sonnet", "Sonnet")}
+
+
+def names(settings: Settings) -> tuple[str, str]:
+    """(full, short) name of the agent's model for emails, e.g. ("Gemini 4 Neon", "Neon")."""
+    m = cfg(settings)["model"].split("/")[-1]
+    for k, v in NAMES.items():
+        if m.startswith(k):
+            return v
+    return m, m
+
+
+class _AnthropicChat:
+    """The Messages API: tool_use / tool_result blocks, adaptive thinking, effort, automatic prompt caching."""
+
+    provider = "anthropic"
+
+    def __init__(self, c: dict, client):
+        if client is None:
+            if not env("ANTHROPIC_API_KEY"):
+                raise RuntimeError("ANTHROPIC_API_KEY is not set in .env")
+            import anthropic
+            client = anthropic.Anthropic(api_key=env("ANTHROPIC_API_KEY"), timeout=c["timeout_seconds"])
+        self.c, self.client, self.messages = c, client, []
+
+    def start(self, brief: str) -> None:
+        self.messages = [{"role": "user", "content": brief}]
+
+    def turn(self, n: int, ref: str, alert_id, tool_calls) -> tuple[list, float]:
+        c, t0 = self.c, time.monotonic()
+        body = dict(model=c["model"], max_tokens=16000, system=SYSTEM, tools=TOOLS, messages=self.messages,
                     thinking={"type": "adaptive"}, output_config={"effort": c["effort"]},
                     cache_control={"type": "ephemeral"})  # the growing conversation is re-read from cache each turn
-        with llmlog.call("anthropic", c["model"], "agent", system=SYSTEM, prompt=messages[-1]["content"],
-                         request=body | {"tools": [t["name"] for t in TOOLS]}, ref=f"{run_ref}:turn{turn}",
-                         alert_id=alert_id, settings={"effort": c["effort"], "max_tokens": 16000,
-                                                      "thinking": "adaptive", "turn": turn,
-                                                      # the lookups answered in this turn's prompt
-                                                      "tool_calls": toolbox.log[logged:] or None}) as lc:
-            logged = len(toolbox.log)
-            resp = client.messages.create(**body)
+        with llmlog.call("anthropic", c["model"], "agent", system=SYSTEM, prompt=self.messages[-1]["content"],
+                         request=body | {"tools": [t["name"] for t in TOOLS]}, ref=ref, alert_id=alert_id,
+                         settings={"effort": c["effort"], "max_tokens": 16000, "thinking": "adaptive", "turn": n,
+                                   "tool_calls": tool_calls}) as lc:
+            resp = self.client.messages.create(**body)
             with contextlib.suppress(Exception):  # a test double may not look like an SDK response
                 lc.anthropic(resp)
-        total += usage.record(resp.model, resp.usage, "agent", ref=f"{run_ref}:turn{turn}", alert_id=alert_id,
-                              seconds=round(time.monotonic() - t0, 1))
+        cost = usage.record(resp.model, resp.usage, "agent", ref=ref, alert_id=alert_id,
+                            seconds=round(time.monotonic() - t0, 1))
         if resp.stop_reason == "refusal":
             raise RuntimeError(f"Opus declined: {getattr(resp, 'stop_details', None)}")
         if resp.stop_reason == "max_tokens":
             raise RuntimeError("Opus ran out of output tokens")
-        messages.append({"role": "assistant", "content": resp.content})
-        results, answer, problem = [], None, None
-        for block in resp.content:
-            if block.type != "tool_use":
-                continue
-            if block.name == "submit_answer":
+        self.messages.append({"role": "assistant", "content": resp.content})
+        return [(b.id, b.name, dict(b.input or {})) for b in resp.content if b.type == "tool_use"], cost
+
+    def reply(self, results: list, note: str | None) -> None:
+        blocks = [{"type": "tool_result", "tool_use_id": i, "content": text} | ({"is_error": True} if err else {})
+                  for i, text, err in results]
+        self.messages.append({"role": "user", "content": blocks + ([{"type": "text", "text": note}] if note else [])})
+
+    def nudge(self, text: str) -> None:
+        self.messages.append({"role": "user", "content": text})
+
+
+class _OpenRouterChat:
+    """Any tool-calling model on OpenRouter (OpenAI chat format): function tools, tool_calls, role "tool" replies.
+    `client` is anything with httpx's post() (a test double in tests)."""
+
+    provider = "openrouter_chat"
+
+    def __init__(self, c: dict, client):
+        if client is None and not env("OPENROUTER_API_KEY"):
+            raise RuntimeError("OPENROUTER_API_KEY is not set in .env")
+        self.c, self.http, self.messages = c, client or httpx, []
+        self.tools = [{"type": "function", "function": {"name": t["name"], "description": t["description"],
+                                                        "parameters": t["input_schema"]}} for t in TOOLS]
+
+    def start(self, brief: str) -> None:
+        self.messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": brief}]
+
+    def turn(self, n: int, ref: str, alert_id, tool_calls) -> tuple[list, float]:
+        c, t0 = self.c, time.monotonic()
+        reasoning = {"effort": c["effort"]}
+        max_tokens = int(c.get("max_tokens", 16000))
+        body = {"model": c["model"], "max_tokens": max_tokens, "reasoning": reasoning, "usage": {"include": True},
+                "tools": self.tools, "tool_choice": "auto", "messages": self.messages}
+        with llmlog.call("openrouter_chat", c["model"], "agent", system=SYSTEM, prompt=self.messages[-1].get("content"),
+                         request=body | {"tools": [t["name"] for t in TOOLS]}, ref=ref, alert_id=alert_id,
+                         settings={**reasoning, "max_tokens": max_tokens, "turn": n, "tool_calls": tool_calls}) as lc:
+            r = self.http.post(OPENROUTER_URL, json=body, timeout=c["timeout_seconds"],
+                               headers={"Authorization": f"Bearer {env('OPENROUTER_API_KEY')}"})
+            lc.http(r)
+            r.raise_for_status()
+            data = r.json()
+            lc.openai_chat(data)
+        if data.get("error"):
+            raise RuntimeError(f"{c['model']} error: {data['error']}")
+        cost = usage.record_usd(data.get("model") or c["model"], data.get("usage") or {}, "agent", ref=ref,
+                                alert_id=alert_id, seconds=round(time.monotonic() - t0, 1))
+        ch = (data.get("choices") or [{}])[0]
+        msg = ch.get("message") or {}
+        calls = msg.get("tool_calls") or []
+        if ch.get("finish_reason") == "length" and not calls:
+            raise RuntimeError(f"{c['model']} ran out of output tokens")
+        keep = {"role": "assistant", "content": msg.get("content") or ""}
+        if calls:
+            keep["tool_calls"] = calls
+        if msg.get("reasoning_details"):   # some models need their reasoning passed back between tool calls
+            keep["reasoning_details"] = msg["reasoning_details"]
+        self.messages.append(keep)
+        out = []
+        for tc in calls:
+            fn = tc.get("function") or {}
+            try:
+                args = json.loads(fn.get("arguments") or "{}")
+                if not isinstance(args, dict):
+                    raise ValueError("arguments must be a JSON object")
+            except ValueError as exc:
+                args = exc
+            out.append((tc.get("id"), fn.get("name"), args))
+        return out, cost
+
+    def reply(self, results: list, note: str | None) -> None:
+        for i, text, err in results:
+            self.messages.append({"role": "tool", "tool_call_id": i, "content": ("ERROR: " if err else "") + text})
+        if note:
+            self.messages.append({"role": "user", "content": note})
+
+    def nudge(self, text: str) -> None:
+        self.messages.append({"role": "user", "content": text})
+
+
+CHATS = {"anthropic": _AnthropicChat, "openrouter_chat": _OpenRouterChat}
+
+
+def investigate(settings: Settings, brief: str, toolbox: Toolbox, *, run_ref: str, alert_id=None,
+                client=None) -> dict:
+    """Run the agent with tools until it submits an answer. Returns {answer, tool_log, cost_usd, turns, seconds}.
+
+    The model comes from config `agent` (provider anthropic or openrouter_chat). The loop, the tools and the
+    checks on the answer are the same for every provider. Raises RuntimeError on refusal, a missing key, or no
+    answer within max_turns.
+    """
+    c = cfg(settings)
+    provider = c.get("provider", "anthropic")
+    if provider not in CHATS:
+        raise RuntimeError(f"agent.provider {provider!r} is not supported; use one of {', '.join(CHATS)}")
+    chat = CHATS[provider](c, client)
+    chat.start(brief)
+    total, t_start = 0.0, time.monotonic()
+    logged = 0   # tool calls already recorded in a turn's log entry
+    for turn in range(1, c["max_turns"] + 1):
+        calls, cost = chat.turn(turn, f"{run_ref}:turn{turn}", alert_id, toolbox.log[logged:] or None)
+        logged = len(toolbox.log)
+        total += cost
+        results, answer = [], None
+        for call_id, name, args in calls:
+            if isinstance(args, Exception):
+                results.append((call_id, f"Your arguments were not valid JSON ({args}); call {name} again.", True))
+            elif name == "submit_answer":
                 try:
-                    answer = Answer.model_validate(block.input)
+                    answer = Answer.model_validate(args)
                     problem = toolbox.apply_sizing(answer)
                     if problem:
                         raise ValueError(problem)
-                    results.append({"type": "tool_result", "tool_use_id": block.id, "content": "received"})
+                    results.append((call_id, "received", False))
                 except (ValidationError, ValueError) as exc:
-                    answer, problem = None, str(exc)[:1500]
-                    results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": True,
-                                    "content": f"Invalid answer, fix and call submit_answer again: {problem}"})
+                    answer = None
+                    results.append((call_id, f"Invalid answer, fix and call submit_answer again: {str(exc)[:1500]}",
+                                    True))
             else:
-                text, err = toolbox.run(block.name, dict(block.input or {}))
-                results.append({"type": "tool_result", "tool_use_id": block.id, "content": text, "is_error": err})
+                text, err = toolbox.run(name, args)
+                results.append((call_id, text, err))
         if answer is not None:
             return {"answer": answer, "tool_log": toolbox.log, "cost_usd": total, "turns": turn,
                     "seconds": round(time.monotonic() - t_start, 1)}
         if not results:  # ended with text and no answer: ask for it
-            messages.append({"role": "user", "content": "Please call submit_answer now with your final answer."})
+            chat.nudge("Please call submit_answer now with your final answer.")
             continue
-        if turn == c["max_turns"] - 1:
-            results.append({"type": "text", "text": "That was your last lookup. Call submit_answer now."})
-        messages.append({"role": "user", "content": results})
+        chat.reply(results, "That was your last lookup. Call submit_answer now." if turn == c["max_turns"] - 1 else None)
     raise RuntimeError(f"no answer after {c['max_turns']} turns")
 
 
@@ -508,11 +636,11 @@ def review_alert(settings: Settings, alert, closes: pd.DataFrame, reasons: list[
     a: Answer = out["answer"]
     plan = a.model_dump() | {"reasons": reasons, "accounts": {v: k for k, v in box.alias.items()},
                              "cost_usd": out["cost_usd"], "turns": out["turns"], "seconds": out["seconds"],
-                             "sizing": box.sized}
+                             "sizing": box.sized, "agent": names(settings)[0], "agent_model": cfg(settings)["model"]}
     with db.connect() as conn:
         plan_id = db.save_plan(conn, "alert", alert["id"], alert["ticker"], a.decision, a.p_lower, plan, out["tool_log"])
         if alert["id"] is not None:
-            db.save_decision(conn, {"alert_id": alert["id"], "model": "opus_agent", "model_id": cfg(settings)["model"],
+            db.save_decision(conn, {"alert_id": alert["id"], "model": label(settings), "model_id": cfg(settings)["model"],
                                     "decision": a.decision, "p_sell": a.p_lower,
                                     "sell_fraction": sell_fraction(a, alert["ticker"], box),
                                     "reasoning": a.reasoning, "mode": mode, "prompt": "[agent]\n" + brief,
@@ -529,7 +657,7 @@ def review_portfolio(settings: Settings, review: dict, closes: pd.DataFrame, rea
     a: Answer = out["answer"]
     plan = a.model_dump() | {"reasons": reasons, "accounts": {v: k for k, v in box.alias.items()},
                              "cost_usd": out["cost_usd"], "turns": out["turns"], "seconds": out["seconds"],
-                             "sizing": box.sized}
+                             "sizing": box.sized, "agent": names(settings)[0], "agent_model": cfg(settings)["model"]}
     with db.connect() as conn:
         plan_id = db.save_plan(conn, "weekly", None, None, a.decision, a.p_lower, plan, out["tool_log"])
     return out | {"plan_id": plan_id, "plan": plan}
@@ -546,5 +674,6 @@ def plan_for_email(settings: Settings, plan_row) -> dict:
         if m:
             s["method_rule"] = m["rule"]
             s["after"] = m["after"]
-    return p | {"id": plan_row["id"], "status": plan_row["status"], "ticker": plan_row["ticker"],
+    return p | {"agent": p.get("agent") or "Claude Opus", "agent_short": (p.get("agent") or "Claude Opus").split()[-1],
+                "id": plan_row["id"], "status": plan_row["status"], "ticker": plan_row["ticker"],
                 "kind": plan_row["kind"], "tools_used": [t["tool"] for t in json.loads(plan_row["tool_log"] or "[]")]}

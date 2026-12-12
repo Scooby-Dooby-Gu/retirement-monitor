@@ -126,7 +126,7 @@ Tools the Opus agent can call (it chooses which, up to 10 turns):
 | `past_calls` | earlier calls by Opus and the other models, their 5/20-day outcomes, and lessons |
 | `sizing` | shares to sell per method: cap_to_limit, sector_cap, risk_budget, inverse_volatility (also `_fast`, `_downside`), var_limit, vol_spike, tolerance_band, scale_out_25/33/50, exit |
 | `trend_signals` | trend strength (Lemperiere et al. 2014) and a turning-point flag (Wood et al. 2021): readings, not rules |
-| `read_paper` | the research library behind the brief: citation, key finding and full-text sections (`retire papers`) |
+| `read_paper` | the research library behind the brief ([PAPERS.md](PAPERS.md)): citation, key finding and full-text sections (`retire papers`) |
 | `submit_answer` | the final SELL / TRIM / HOLD and plan, naming one sizing method per sell step |
 
 ## Three tiers: code, Gemma, Opus
@@ -160,6 +160,8 @@ threshold), a serious news tag, Gemma unsure, or a limit crossed (1-day VaR 4%, 
 - Opus never picks share counts itself: it chooses a sizing method (risk budget, inverse volatility, a limit,
   a volatility spike, scale out by 1/4, 1/3 or 1/2, or exit) and code computes the shares. Methods and limits: `config.yaml` `sizing`.
 - The alert email goes out first, noting when Opus is taking a closer look; its plan follows in a second email.
+- The investigating agent can run on any tool-calling model: `agent.provider: openrouter_chat` and `agent.model`
+  (e.g. `openai/gpt-6.3-astra`) in `config.yaml`, or `retire escalate --alert N --dry-run --agent-model MODEL` to try one.
 - Every Opus call is logged with its tokens and cost (prices in `config.yaml` `anthropic_pricing`). The
   weekly review and the monthly recap include a one-line usage summary.
 - Set `SEC_CONTACT` in `.env` (e.g. `Your Name you@example.com`) so triage and Opus can read SEC filings.

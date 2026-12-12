@@ -65,14 +65,14 @@ Limits: VaR {{ limits.max_var_1d_pct }}%, one holding {{ '%.0f' % limits.max_hol
 <tr><td style="padding:8px 24px 0 24px;font-size:14px;line-height:1.5;">
 <div style="padding:10px;background:#fff8e6;border-radius:8px;border:1px solid #f0e2b8;">
 <strong>Limit crossed:</strong> {{ r.reasons | join('; ') }}.
-{% if not p_plan %}<br>Opus did not review it this time: {{ skipped or 'see the log' }}.{% endif %}
+{% if not p_plan %}<br>{{ agent_name or 'The agent' }} did not review it this time: {{ skipped or 'see the log' }}.{% endif %}
 </div>
 </td></tr>
 {% endif %}
 {% if p_plan %}{% with p = p_plan %}{% include "_plan.html" %}{% endwith %}{% endif %}
 
 <tr><td style="padding:8px 24px 16px 24px;font-size:13px;color:#6b6760;line-height:1.6;">
-{% if pending %}{{ pending }} Opus plan{{ '' if pending == 1 else 's' }} still waiting for your answer (<code>retire plans</code>).<br>{% endif %}
+{% if pending %}{{ pending }} agent plan{{ '' if pending == 1 else 's' }} still waiting for your answer (<code>retire plans</code>).<br>{% endif %}
 {{ usage_line }}
 </td></tr>
 {% endblock %}

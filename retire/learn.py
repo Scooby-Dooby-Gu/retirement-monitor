@@ -85,7 +85,7 @@ def write_lessons(settings: Settings, client=None, limit: int = 10) -> int:
         todo = conn.execute(
             "SELECT d.*, a.date, a.ticker, a.raw_pct FROM decisions d JOIN alerts a ON a.id = d.alert_id"
             f" JOIN call_scores s ON s.decision_id = d.id AND s.horizon = 20"
-            f" WHERE d.model IN ({','.join('?' * len(LESSON_MODELS))})"
+            f" WHERE (d.model IN ({','.join('?' * len(LESSON_MODELS))}) OR d.model LIKE 'agent\\_%' ESCAPE '\\')"
             " AND d.id NOT IN (SELECT decision_id FROM lessons WHERE decision_id IS NOT NULL)"
             " ORDER BY a.date LIMIT ?", (*LESSON_MODELS, limit)).fetchall()
         todo = [(r, db.scores_for(conn, r["id"])) for r in todo]
@@ -97,7 +97,10 @@ def write_lessons(settings: Settings, client=None, limit: int = 10) -> int:
             return 0
         import anthropic
         client = anthropic.Anthropic(api_key=env("ANTHROPIC_API_KEY"), timeout=120)
-    model = (settings.raw.get("agent") or {}).get("model", "claude-opus-5-5")
+    ag = settings.raw.get("agent") or {}
+    # Lessons are written by Claude; when the agent runs on another provider, `agent.lesson_model` (default Opus).
+    model = ag.get("lesson_model") or (ag.get("model", "claude-opus-5-5")
+                                       if ag.get("provider", "anthropic") == "anthropic" else "claude-opus-5-5")
     n = 0
     for r, scores in todo:
         try:

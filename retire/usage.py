@@ -70,6 +70,23 @@ def cost(model_id: str, t: dict) -> float:
             + t["cache_read_tokens"] * p.get("cache_read", p["input"] * 0.1)) / 1_000_000
 
 
+def record_usd(model_id: str, u: dict, purpose: str, *, ref: str | None = None, alert_id=None,
+               seconds: float | None = None) -> float:
+    """Log one OpenAI-format call (OpenRouter) whose cost the provider reported. Returns the cost in USD."""
+    try:
+        cached = ((u.get("prompt_tokens_details") or {}).get("cached_tokens")) or 0
+        usd = float(u.get("cost") or 0.0)
+        with db.connect() as conn:
+            db.save_usage(conn, {"model_id": model_id, "purpose": purpose, "ref": ref, "alert_id": alert_id,
+                                 "input_tokens": (u.get("prompt_tokens") or 0) - cached,
+                                 "output_tokens": u.get("completion_tokens") or 0, "cache_write_tokens": 0,
+                                 "cache_read_tokens": cached, "cost_usd": usd, "seconds": seconds})
+        return usd
+    except Exception:  # noqa: BLE001
+        log.exception("could not record usage")
+        return 0.0
+
+
 def record(model_id: str, usage_obj, purpose: str, *, ref: str | None = None, alert_id=None,
            seconds: float | None = None) -> float:
     """Log one call. Returns its cost in USD (0.0 if it couldn't be recorded)."""
@@ -155,10 +172,10 @@ def summary_line(days: int | None = 7, month: str | None = None) -> str:
     mtd = month_to_date_usd()
     window = f"in {month}" if month else f"in the last {days} days"
     if not t["calls"]:
-        return f"Opus API use {window}: none. Month to date: ${mtd:,.2f}."
+        return f"Paid AI use {window}: none. Month to date: ${mtd:,.2f}."
     agent = t["by_purpose"].get("agent", {})
     extra = f", including {t['agent_runs']} deeper review{'s' if t['agent_runs'] != 1 else ''} (${agent['cost_usd']:,.2f})" \
         if agent else ""
-    return (f"Opus API use {window}: {t['calls']} call{'s' if t['calls'] != 1 else ''}, "
+    return (f"Paid AI use {window}: {t['calls']} call{'s' if t['calls'] != 1 else ''}, "
             f"{(t['input_tokens'] + t['cache_write_tokens'] + t['cache_read_tokens']) / 1000:,.0f}K tokens in, "
             f"{t['output_tokens'] / 1000:,.0f}K out, ${t['cost_usd']:,.2f}{extra}. Month to date: ${mtd:,.2f}.")

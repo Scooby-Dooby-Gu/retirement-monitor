@@ -78,7 +78,7 @@ comparison. In back-tests on past alerts, none of them reliably beat simple rule
 {% if escalation %}
 <tr><td style="padding:0 24px 12px 24px;">
 <div style="font-size:14px;line-height:1.5;padding:10px;background:#fff8e6;border-radius:8px;border:1px solid #f0e2b8;">
-  <strong>Sent to Claude Opus for a closer look</strong> ({{ escalation | join('; ') }}).
+  <strong>Sent to {{ agent_name or 'Claude Opus' }} for a closer look</strong> ({{ escalation | join('; ') }}).
   You'll get a separate email with its findings and a proposed plan.
 </div>
 </td></tr>

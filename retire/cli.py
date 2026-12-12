@@ -414,6 +414,18 @@ def cmd_escalate(settings, args) -> None:
     from . import escalate
 
     closes = _closes_for(settings, args)
+    if args.agent_model or args.agent_provider or args.effort:
+        a_cfg = dict(settings.raw.get("agent") or {})
+        if args.agent_model:
+            a_cfg["model"] = args.agent_model
+            a_cfg["provider"] = args.agent_provider or ("anthropic" if args.agent_model.startswith("claude")
+                                                        else "openrouter_chat")
+        elif args.agent_provider:
+            a_cfg["provider"] = args.agent_provider
+        if args.effort:
+            a_cfg["effort"] = args.effort
+        a_cfg.pop("label", None)
+        settings.raw["agent"] = a_cfg
     for alert_id in args.alert:
         with db.connect() as conn:
             a = db.get_alert(conn, alert_id)
@@ -648,6 +660,10 @@ def main(argv: list[str] | None = None) -> None:
     es = sub.add_parser("escalate", help="have Opus investigate logged alerts with its tools (costs money)")
     es.add_argument("--alert", type=int, nargs="+", required=True)
     es.add_argument("--dry-run", action="store_true", help="write the plan email to out/ instead of sending")
+    es.add_argument("--agent-model", help="run this model instead of config agent.model, e.g. openai/gpt-6.3-astra")
+    es.add_argument("--agent-provider", choices=["anthropic", "openrouter_chat"],
+                    help="its provider (default: anthropic for claude-* models, else openrouter_chat)")
+    es.add_argument("--effort", help="reasoning effort for this run (low, medium, high)")
     wr = sub.add_parser("weekly", help="run the weekly risk review now")
     wr.add_argument("--dry-run", action="store_true")
     rg = sub.add_parser("regime", help="market regime (monthly) and 50-day buy-back signals; emails")

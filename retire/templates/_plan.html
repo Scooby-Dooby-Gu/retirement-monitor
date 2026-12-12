@@ -1,4 +1,4 @@
-{# A proposed plan from Opus. Expects `p` from agent.plan_for_email. #}
+{# A proposed plan from the agent (p.agent names the model). Expects `p` from agent.plan_for_email. #}
 {% set dcolor = {'SELL': '#cf222e', 'TRIM': '#9a6700', 'HOLD': '#1a7f37'} %}
 <tr><td style="padding:8px 24px;">
 <div style="font-size:15px;line-height:1.6;">
@@ -42,7 +42,7 @@
   <strong>Nothing has been traded.</strong> This is plan #{{ p.id }}, waiting for you. To record your answer:
   <code>retire plans approve {{ p.id }}</code> or <code>retire plans reject {{ p.id }}</code>. Any trade is yours to place at the broker.
   <div style="font-size:12px;color:#8a857c;margin-top:4px;">
-  Escalated because: {{ p.reasons | join('; ') }}. Opus looked up: {{ p.tools_used | join(', ') or 'nothing' }}.
+  Escalated because: {{ p.reasons | join('; ') }}. {{ p.agent_short }} looked up: {{ p.tools_used | join(', ') or 'nothing' }}.
   {{ p.turns }} steps, {{ '%.0f' % p.seconds }}s, API cost ${{ '%.2f' % p.cost_usd }}.
   </div>
 </div>

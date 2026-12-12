@@ -80,7 +80,7 @@ def _check_one(settings: Settings, ticker: str, closes, positions: dict, snap: d
         subject = f"{ticker} {move.raw_pct:+.1f}% today" + (f": {t['headline']}" if t else "")
         html = notify.render("alert.html", move=move, name=settings.name(ticker), t=t,
                              sources=result.get("sources", []), position=positions[ticker], snap=snap,
-                             calls=calls, escalation=reasons)
+                             calls=calls, escalation=reasons, agent_name=_agent_name(settings))
         # deliver() queues the email for retry instead of raising, so the alert is always logged below
         # and the next check doesn't send a duplicate.
         where = notify.deliver(subject, html, kind=f"alert-{ticker}", dry_run=dry_run)
@@ -110,6 +110,11 @@ def _check_one(settings: Settings, ticker: str, closes, positions: dict, snap: d
         summary.setdefault("escalations", []).append({"ticker": ticker, "result": "dry run, would escalate: "
                                                       + "; ".join(reasons)})
     summary["alerts"].append({"ticker": ticker, "raw_pct": move.raw_pct, "z": move.z, "result": where})
+
+
+def _agent_name(settings, short=False) -> str:
+    from . import agent   # imported late: agent imports this module's neighbours
+    return agent.names(settings)[1 if short else 0]
 
 
 def escalate_alert(settings: Settings, alert_id: int, reasons: list[str], closes, *, dry_run: bool = False,
@@ -142,11 +147,11 @@ def escalate_alert(settings: Settings, alert_id: int, reasons: list[str], closes
         db.save_escalation(conn, "alert", alert_id, reasons, "ran", "", out["plan_id"])
         p = agent.plan_for_email(settings, db.get_plan(conn, out["plan_id"]))
     a = out["answer"]
-    title = f"{alert['ticker']}: Opus proposes {a.decision}"
+    title = f"{alert['ticker']}: {agent.names(settings)[1]} proposes {a.decision}"
     html = notify.render("plan.html", p=p, title=title, when=alert["date"])
     where = notify.deliver(f"{title} (plan #{out['plan_id']}, needs your OK)", html,
                            kind=f"plan-{out['plan_id']}", dry_run=dry_run)
-    log.info("Opus plan %s for alert %s: %s, $%.2f, %s", out["plan_id"], alert_id, a.decision, out["cost_usd"], where)
+    log.info("Agent plan %s for alert %s: %s, $%.2f, %s", out["plan_id"], alert_id, a.decision, out["cost_usd"], where)
     return f"plan #{out['plan_id']} {a.decision} (${out['cost_usd']:.2f}): {where}"
 
 
@@ -208,10 +213,10 @@ def run_weekly(settings: Settings, *, dry_run: bool = False, closes=None, client
     from .escalate import cfg as esc_cfg, sector_weights
     html = notify.render("review.html", r=r, note=note, p_plan=plan, skipped=skipped, pending=pending,
                          usage_line=usage.summary_line(days=7), sectors=sector_weights(settings, r["risk"]),
-                         limits=esc_cfg(settings))
+                         limits=esc_cfg(settings), agent_name=_agent_name(settings))
     status = "limit crossed" if r["reasons"] else ("some risk figures missing" if r.get("missing") else "within limits")
     subject = f"Weekly risk review: {status}" + \
-        (f", Opus proposes {plan['decision']}" if plan else "")
+        (f", {_agent_name(settings, short=True)} proposes {plan['decision']}" if plan else "")
     where = notify.deliver(subject, html, kind=f"weekly-{r['facts']['as_of']}", dry_run=dry_run)
     return {"status": "ok", "as_of": r["facts"]["as_of"], "reasons": r["reasons"], "flags": r["flags"],
             "llm_error": error, "plan": plan["id"] if plan else None, "skipped": skipped, "result": where}

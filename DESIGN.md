@@ -748,6 +748,16 @@ are saved in `plans` as `pending`; `retire plans approve|reject N` records the a
 Each investigation also writes an `opus_agent` row to `decisions`, so `retire backtest` scores it next to
 the one-shot models. The one-shot prompt-v1 calls stay as they were (the 61-case backtest found v1 best).
 
+**Any provider (added 2026-12-12).** `agent.provider` picks the API: `anthropic` (default, the loop above) or
+`openrouter_chat`, any tool-calling model on OpenRouter (e.g. `openai/gpt-6.3-astra`, `google/gemini-4-neon`). A
+small adapter per provider translates the same tools and messages (Anthropic `tool_use`/`tool_result` blocks vs
+OpenAI `tool_calls` and `role: "tool"` replies); the loop, the tools, the answer checks and the sizing are shared.
+On OpenRouter, `effort` becomes `reasoning.effort`, `max_tokens` is optional, and the cost OpenRouter reports goes
+into `api_usage`, so the monthly budget covers every provider. The decision is saved as `opus_agent` for Claude
+and `agent_<model>` otherwise (or `agent.label`). Try one by hand without changing config:
+`retire escalate --alert 4 --dry-run --agent-model openai/gpt-6.3-astra --effort high`. First live run (Gemini 4
+Neon, effort low, TEAM -16.7% alert): 3 turns, 7 lookups called in parallel, $0.07, a TRIM by sector_cap.
+
 ### 11.3 Learning loop (`learn.py`)
 
 Daily after `learning.time`: every call in `decisions` is scored at 5 and 20 trading days (`call_scores`:

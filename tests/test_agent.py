@@ -132,7 +132,7 @@ def test_budget_block(tmpdb):
     assert "daily cap" in escalate.budget_block(s)
     usage.record("claude-opus-5-5", USAGE, "agent", ref="a:1")
     usage.record("claude-opus-5-5", USAGE, "agent", ref="a:2")
-    assert "monthly Opus budget" in escalate.budget_block(s)
+    assert "monthly AI budget" in escalate.budget_block(s)
 
 
 def test_portfolio_limits():
@@ -276,7 +276,7 @@ def test_weekly_review_within_limits(tmpdb):
     res = jobs.run_weekly(s, dry_run=True, closes=_closes())
     assert res["reasons"] == [] and res["plan"] is None and res["llm_error"]   # Gemma unreachable: numbers still go out
     html = next(tmpdb.glob("*weekly*.html")).read_text()
-    assert "Risk within your limits" in html and "Opus API use in the last 7 days: none" in html
+    assert "Risk within your limits" in html and "Paid AI use in the last 7 days: none" in html
 
 
 def test_weekly_review_escalates_and_includes_usage(tmpdb):
@@ -416,3 +416,60 @@ def test_inverse_volatility_variants_and_trend_signals():
     out, err = box.run("trend_signals", {"ticker": "AAA"})
     assert not err and "trend_strength" in out
     assert any(t["name"] == "trend_signals" for t in agent.TOOLS)
+
+
+class FakeOpenRouter:
+    """Plays back OpenAI-format chat completions (OpenRouter) and records each request body."""
+
+    def __init__(self, messages):
+        self.replies, self.sent = list(messages), []
+
+    def post(self, url, json=None, headers=None, timeout=None):
+        import copy
+        self.sent.append(copy.deepcopy(json))
+        msg = self.replies.pop(0)
+        data = {"id": "gen-1", "model": "openai/gpt-6.3-astra",
+                "choices": [{"message": msg, "finish_reason": "tool_calls" if msg.get("tool_calls") else "stop"}],
+                "usage": {"prompt_tokens": 1000, "completion_tokens": 200, "cost": 0.01}}
+        return NS(status_code=200, json=lambda: data, raise_for_status=lambda: None, text="")
+
+
+def _call(i, name, args):
+    return {"id": i, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+
+
+def test_agent_runs_on_an_openrouter_model(tmpdb):
+    from retire import usage
+    s = _settings(max_holding_weight_pct=99)
+    s.raw["agent"] = {"provider": "openrouter_chat", "model": "openai/gpt-6.3-astra", "effort": "high"}
+    fake = FakeOpenRouter([
+        {"role": "assistant", "content": "", "tool_calls": [_call("c1", "sizing", {"ticker": "AAA"}),
+                                                            _call("c2", "price_history", {"ticker": "AAA"})]},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c3", "type": "function",
+                                                                "function": {"name": "news", "arguments": "{bad"}}]},
+        {"role": "assistant", "content": "", "tool_calls": [_call("c4", "submit_answer", ANSWER)]},
+    ])
+    out = agent.review_alert(s, _alert(tmpdb), _closes(), ["big move"], mode="backfill", client=fake)
+    first = fake.sent[0]
+    assert first["model"] == "openai/gpt-6.3-astra" and first["reasoning"] == {"effort": "high"}
+    assert first["messages"][0]["role"] == "system" and "risk reviewer" in first["messages"][0]["content"]
+    assert {t["function"]["name"] for t in first["tools"]} == {t["name"] for t in agent.TOOLS}
+    second = fake.sent[1]["messages"]
+    tool_msgs = [m for m in second if m["role"] == "tool"]
+    assert [m["tool_call_id"] for m in tool_msgs] == ["c1", "c2"]
+    assert tool_msgs[1]["content"].startswith("ERROR: ")       # price_history without days: an error, sent back
+    bad = [m for m in fake.sent[2]["messages"] if m["role"] == "tool"][-1]
+    assert bad["tool_call_id"] == "c3" and "not valid JSON" in bad["content"]
+    assert out["answer"].decision == "TRIM" and out["turns"] == 3
+    assert out["plan"]["plan"]["steps"][0]["shares"] > 0
+    with db.connect() as conn:
+        assert conn.execute("SELECT model FROM decisions WHERE model LIKE 'agent_%'").fetchone()[0] == \
+            "agent_gpt-6.3-astra"
+    assert abs(out["cost_usd"] - 0.03) < 1e-9 and usage.month_to_date_usd() >= 0.03
+
+
+def test_agent_provider_must_be_known(tmpdb):
+    s = _settings(max_holding_weight_pct=99)
+    s.raw["agent"] = {"provider": "nope", "model": "x"}
+    with pytest.raises(RuntimeError, match="not supported"):
+        agent.investigate(s, "brief", agent.Toolbox(s, _closes()), run_ref="t")

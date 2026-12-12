@@ -123,10 +123,10 @@ def budget_block(settings, now: datetime | None = None) -> str | None:
     now = now or datetime.now(timezone.utc)
     spent = usage.month_to_date_usd(now)
     if c["monthly_budget_usd"] is not None and spent >= c["monthly_budget_usd"]:
-        return f"monthly Opus budget reached (${spent:,.2f} of ${c['monthly_budget_usd']:,.2f})"
+        return f"monthly AI budget reached (${spent:,.2f} of ${c['monthly_budget_usd']:,.2f})"
     with db.connect() as conn:
         runs = conn.execute("SELECT COUNT(*) FROM escalations WHERE status IN ('ran', 'failed') AND created_at >= ?",
                             (now.strftime("%Y-%m-%dT00:00:00"),)).fetchone()[0]
     if runs >= c["max_agent_runs_per_day"]:
-        return f"daily cap of {c['max_agent_runs_per_day']} Opus reviews reached"
+        return f"daily cap of {c['max_agent_runs_per_day']} agent reviews reached"
     return None

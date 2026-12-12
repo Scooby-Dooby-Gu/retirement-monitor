@@ -113,9 +113,12 @@ escalation:
   monthly_budget_usd: 25.0
   max_agent_runs_per_day: 6       # was 3; 29 holdings now
 
-agent:                            # tier 3: Opus with tools (retire/agent.py)
-  model: claude-opus-5-5
-  effort: high
+agent:                            # tier 3: a model with tools (retire/agent.py)
+  provider: openrouter_chat       # anthropic, or openrouter_chat for any tool-calling model on OpenRouter
+  model: google/gemini-4-neon     # 2026-12-12: same calls as Opus and Astra on 6 alerts at about half the cost.
+                                  # Back to Opus: provider anthropic, model claude-opus-5-5, effort high
+  effort: low
+  max_tokens: 4000
   max_turns: 10                   # API round trips per investigation
   timeout_seconds: 300
 
