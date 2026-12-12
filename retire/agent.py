@@ -57,6 +57,19 @@ class Answer(BaseModel):
     plan: Plan
 
 
+def sell_fraction(a: "Answer", ticker: str, box: "Toolbox") -> float:
+    """Share of the alerted holding the plan sells: 1 for SELL, 0 for HOLD, shares/held for TRIM.
+    Stored with the decision so the backtest credits a TRIM with the part it actually sells."""
+    if a.decision == "SELL":
+        return 1.0
+    if a.decision == "HOLD":
+        return 0.0
+    held = sum(q for t, q in ((p.ticker, p.qty) for p in box.s.positions) if t == ticker)
+    sold = sum(st.shares or 0 for st in a.plan.steps
+               if st.ticker.upper().strip() == ticker and st.action in ("sell", "trim"))
+    return round(min(sold / held, 1.0), 4) if held else 0.0
+
+
 TOOLS = [
     {"name": "price_history",
      "description": "Daily closes for one symbol with its sector ETF and the S&P 500 (SPY): the last `days` rows "
@@ -267,12 +280,18 @@ class Toolbox:
                 sql += " AND a.ticker = ?"
                 args.append(t)
             if self.cutoff:
-                sql += " AND a.date < ?"
-                args.append(self.cutoff)
+                # Point in time: only calls that had been made before the cutoff (a later backfill of an
+                # older alert was written with hindsight).
+                sql += " AND a.date < ? AND substr(d.created_at, 1, 10) < ?"
+                args += [self.cutoff, self.cutoff]
             rows = conn.execute(sql + " ORDER BY a.date DESC LIMIT 30", args).fetchall()
             calls = []
+            idx = self.closes.index        # already cut to before the cutoff in historical mode
             for r in rows:
                 sc = db.scores_for(conn, r["id"])
+                if self.cutoff:            # an outcome counts only if its horizon had ended before the cutoff
+                    i = idx.searchsorted(pd.Timestamp(r["date"]))
+                    sc = {h: v for h, v in sc.items() if i + h < len(idx)}
                 calls.append({"date": r["date"], "ticker": r["ticker"], "move_pct": _r(r["raw_pct"]), "model": r["model"],
                               "call": r["decision"], "p_lower": _r(r["p_sell"], 2),
                               **{f"stock_after_{h}d_pct": _r(sc[h]["stock_pct"]) for h in sc},
@@ -298,19 +317,30 @@ class Toolbox:
         Returns a problem to send back to the model, or None.
         """
         steps: list[Step] = []
+        sized: set[str] = set()
         for st in answer.plan.steps:
             if st.action not in ("sell", "trim"):
                 steps.append(st)
                 continue
             method = "exit" if st.action == "sell" and not st.method else st.method
             try:
-                cand = self.sizing(st.ticker)
+                holding = self._holding(st.ticker)
+                cand = self.sizing(holding)
             except ValueError as exc:
                 return str(exc)
+            # Each method is sized against today's whole position, so two sell/trim steps on one holding
+            # could add up to more shares than are held.
+            if holding in sized:
+                return (f"more than one sell/trim step for {holding}. Use one step per holding with the single "
+                        "sizing method that fits.")
+            sized.add(holding)
             m = cand["methods"].get(method or "")
             if m is None:
                 return (f"step for {st.ticker}: method {method!r} is not one of {sorted(cand['methods'])}. "
                         "Call sizing and pick one of its methods.")
+            if m.get("feasible") is False:
+                return (f"step for {st.ticker}: {method} can't meet its rule by selling this holding ({m['note']}). "
+                        "Pick another method, or explain the limit in the plan without a sell step for it.")
             if not m["shares_to_sell"]:
                 return (f"step for {st.ticker}: {method} sells 0 shares (its rule is already met). Pick another "
                         "method, or make it hold/watch.")
@@ -451,7 +481,8 @@ def review_alert(settings: Settings, alert, closes: pd.DataFrame, reasons: list[
         plan_id = db.save_plan(conn, "alert", alert["id"], alert["ticker"], a.decision, a.p_lower, plan, out["tool_log"])
         if alert["id"] is not None:
             db.save_decision(conn, {"alert_id": alert["id"], "model": "opus_agent", "model_id": cfg(settings)["model"],
-                                    "decision": "SELL" if a.p_lower >= 0.5 else "HOLD", "p_sell": a.p_lower,
+                                    "decision": a.decision, "p_sell": a.p_lower,
+                                    "sell_fraction": sell_fraction(a, alert["ticker"], box),
                                     "reasoning": a.reasoning, "mode": mode, "prompt": "[agent]\n" + brief,
                                     "raw": json.dumps(plan), "seconds": out["seconds"]})
             if "news_prior" not in db.decisions_for(conn, alert["id"]):

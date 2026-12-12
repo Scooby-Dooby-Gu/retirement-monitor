@@ -31,6 +31,16 @@ BASELINES = ("always HOLD", "always SELL", "sell drops")
 PRIMARY = 20
 
 
+
+def _fraction(x) -> float:
+    """Share of the position a stored decision sells (TRIM rows carry it; older rows don't)."""
+    if x["decision"] == "SELL":
+        return 1.0
+    if x["decision"] == "TRIM":
+        f = x["sell_fraction"] if "sell_fraction" in x.keys() else None
+        return float(f) if f is not None else 0.5
+    return 0.0
+
 def _execution(bars: pd.DataFrame, alert_date: str, created_at: str, tz) -> tuple[pd.Timestamp, float, str] | None:
     d = pd.Timestamp(alert_date)
     created = pd.Timestamp(created_at).tz_convert(tz)
@@ -65,6 +75,8 @@ def evaluate(settings: Settings, horizons: list[int] = HORIZONS) -> list[dict]:
         position = holdings.get(a["ticker"], {}).get("qty", 0) * ex_price
         calls = [(x["model"], x["decision"], x["p_sell"], x.get("p_lag_market"), x["mode"]) for x in decisions
                  if x["alert_id"] == a["id"] and x["decision"]]
+        # How much of the position each call sells: SELL all, HOLD none, TRIM the share its plan sold.
+        frac = {x["model"]: _fraction(x) for x in decisions if x["alert_id"] == a["id"] and x["decision"]}
         calls += [("always HOLD", "HOLD", 0.0, 0.0, "baseline"), ("always SELL", "SELL", 1.0, 1.0, "baseline"),
                   # The simple rule both models matched on the first 7 alerts: sell drops, hold jumps.
                   ("sell drops", "SELL" if a["raw_pct"] < 0 else "HOLD", float(a["raw_pct"] < 0),
@@ -99,17 +111,20 @@ def evaluate(settings: Settings, horizons: list[int] = HORIZONS) -> list[dict]:
                        "complete": done, "end_date": end_date.strftime("%Y-%m-%d") if done else None,
                        "fwd_return_pct": round(r * 100, 2) if done else None, "repeat_sell": repeat[model]}
                 pos = 0.0 if repeat[model] else position
+                f = frac.get(model, 1.0 if dec == "SELL" else 0.0)
+                bearish = dec == "SELL" or (dec == "TRIM" and p is not None and p >= 0.5)
+                row["sell_fraction"] = f
                 if done:
                     fell = r < 0
-                    row |= {"correct": (dec == "SELL") == fell,
-                            "value_added_usd": round(-r * pos if dec == "SELL" else 0.0, 2),
+                    row |= {"correct": bearish == fell,
+                            "value_added_usd": round(-r * pos * f, 2),
                             "brier": round((p - float(fell)) ** 2, 4)}
                 if done and r_spy is not None:
                     lagged = r - r_spy < 0
                     row |= {"spy_return_pct": round(r_spy * 100, 2), "rel_return_pct": round((r - r_spy) * 100, 2),
-                            "correct_rel": (dec == "SELL") == lagged,
+                            "correct_rel": bearish == lagged,
                             # Selling into the S&P 500 instead: gain = market return minus stock return.
-                            "value_added_rel_usd": round(-(r - r_spy) * pos if dec == "SELL" else 0.0, 2),
+                            "value_added_rel_usd": round(-(r - r_spy) * pos * f, 2),
                             "brier_rel": round(((p_lag if p_lag is not None else p) - float(lagged)) ** 2, 4)}
                 rows.append(row)
     return rows

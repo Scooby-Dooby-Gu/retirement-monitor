@@ -81,13 +81,17 @@ class Book:
         return {"weight_pct": float(w[i] * 100), "share_of_risk_pct": float(contrib[i]), "sector_weight_pct": float(sector_w),
                 "portfolio_var95_1d_pct": var, "portfolio_vol_pct": math.sqrt(var_p) * 100}
 
-    def shares_for(self, ticker: str, ok) -> int:
-        """Fewest whole shares to sell so that ok(metrics) is true (binary search; metrics move one way)."""
+    def shares_for(self, ticker: str, ok) -> int | None:
+        """Fewest whole shares to sell so that ok(metrics) is true (binary search; metrics move one way).
+
+        None when even selling the whole position doesn't meet the rule, or the metric can't be computed
+        (NaN never passes ok): "can't be done by selling this stock" is not the same as "sell it all".
+        """
         lo, hi = 0, int(self.qty[ticker])
         if ok(self.metrics(ticker, 0)):
             return 0
         if not ok(self.metrics(ticker, hi)):
-            return hi
+            return None
         while hi - lo > 1:
             mid = (lo + hi) // 2
             lo, hi = (lo, mid) if ok(self.metrics(ticker, mid)) else (mid, hi)
@@ -120,6 +124,11 @@ def candidates(settings: Settings, closes: pd.DataFrame, ticker: str, prices: di
     out: dict[str, dict] = {}
 
     def add(name, shares, rule, note=None):
+        if shares is None:
+            out[name] = {"rule": rule, "shares_to_sell": None, "feasible": False, "by_account": {},
+                         "note": "selling all of this holding still doesn't meet this rule, or the figure "
+                                 "can't be computed from the price history; not usable as a sizing method"}
+            return
         shares = int(min(max(shares, 0), b.qty[ticker]))
         after = b.metrics(ticker, shares)
         out[name] = {"rule": rule, "shares_to_sell": shares,
@@ -169,4 +178,5 @@ def candidates(settings: Settings, closes: pd.DataFrame, ticker: str, prices: di
             "methods": out,
             "how_to_use": "Pick the method whose rule fits the situation and name it in submit_answer as "
                           "sizing_method. The plan uses that method's share counts. A method showing 0 shares "
-                          "means its rule is already met."}
+                          "means its rule is already met. A method with feasible: false can't be met by selling this "
+                          "holding alone and can't be used."}

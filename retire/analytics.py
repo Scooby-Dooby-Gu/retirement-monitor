@@ -166,11 +166,13 @@ def risk_report(settings: Settings, closes: pd.DataFrame, lookback: int = TRADIN
             "max_drawdown_pct": _max_drawdown(window[t]),
         })
 
-    # Portfolio: historical simulation with today's share counts.
-    port_val = sum(holdings[t]["qty"] * window[t] for t in tickers)
+    # Portfolio: historical simulation with today's share counts plus today's cash (cash = no risk), so
+    # every % figure is of the whole portfolio, the same basis the weights and the sizing engine use.
+    cash = sum(settings.cash.values())
+    port_val = sum(holdings[t]["qty"] * window[t] for t in tickers) + cash
     port_ret = port_val.pct_change().dropna()
     hv, cvar, pv = _var(port_ret, level)
-    w = np.array([values[t] for t in tickers]) / sum(values.values())
+    w = np.array([values[t] for t in tickers]) / total
     cov = rets[tickers].dropna().cov().values * TRADING_DAYS
     port_vol = float(math.sqrt(w @ cov @ w) * 100)
     # Each holding's share of total portfolio variance (sums to 100%).
@@ -188,8 +190,8 @@ def risk_report(settings: Settings, closes: pd.DataFrame, lookback: int = TRADIN
         "vol_ann": float(port_ret.std() * math.sqrt(TRADING_DAYS) * 100), "vol_ann_cov": port_vol,
         "beta_spy": _beta(port_ret, rets[market]),
         "var_1d_pct": hv, "cvar_1d_pct": cvar, "var_param_1d_pct": pv,
-        "var_1d_usd": hv / 100 * sum(values.values()), "cvar_1d_usd": cvar / 100 * sum(values.values()),
-        "var_10d_usd": hv / 100 * sum(values.values()) * math.sqrt(10),
+        "var_1d_usd": hv / 100 * total, "cvar_1d_usd": cvar / 100 * total,
+        "var_10d_usd": hv / 100 * total * math.sqrt(10),
         "max_drawdown_pct": _max_drawdown(port_val),
         "diversification_ratio": float((w * np.sqrt(np.diag(cov))).sum() * 100 / port_vol) if port_vol else float("nan"),
         "top_correlations": [{"a": a, "b": b, "corr": round(float(c), 2)} for a, b, c in pairs[:3]],

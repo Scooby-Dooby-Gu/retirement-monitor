@@ -80,8 +80,23 @@ def _message(subject: str, html: str) -> EmailMessage:
     return msg
 
 
+class NotConfigured(RuntimeError):
+    """SMTP settings are missing from .env, and file-only mode (EMAIL_MODE=file) wasn't asked for."""
+
+
+def file_mode() -> bool:
+    return env("EMAIL_MODE").lower() == "file"
+
+
 def send(subject: str, html: str, kind: str, dry_run: bool = False, retry: bool = True) -> str:
-    """Send to everyone in EMAIL_TO, retrying transient failures. Returns where it went; raises if it couldn't."""
+    """Send to everyone in EMAIL_TO, retrying transient failures. Returns where it went; raises if it couldn't.
+
+    Missing SMTP settings raise NotConfigured (so deliver() keeps the email in the outbox) instead of quietly
+    writing a file, unless EMAIL_MODE=file is set in .env for a deliberately email-free setup."""
+    if not dry_run and not smtp_configured() and not file_mode():
+        missing = [k for k in ("SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD", "EMAIL_TO") if not env(k)]
+        raise NotConfigured(f"email settings missing from .env: {', '.join(missing)} "
+                            "(set EMAIL_MODE=file to write emails to out/ instead)")
     if dry_run or not smtp_configured():
         path = OUT_DIR / f"{datetime.now():%Y%m%d-%H%M%S}-{kind}.html"
         path.write_text(html.replace("<title></title>", f"<title>{subject}</title>"))
