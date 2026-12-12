@@ -9,6 +9,8 @@ Budget caps (monthly dollars, runs per day) can stop an escalation; that is logg
 """
 from __future__ import annotations
 
+import math
+
 from datetime import datetime, timezone
 
 from . import db, usage
@@ -74,11 +76,29 @@ def sector_weights(settings, risk: dict) -> dict[str, float]:
     return dict(sorted(out.items(), key=lambda kv: -kv[1]))
 
 
+def _finite(x) -> bool:
+    return isinstance(x, (int, float)) and math.isfinite(x)
+
+
+def missing_figures(risk: dict) -> list[str]:
+    """Risk figures that couldn't be computed (NaN: too little price history, a missing price).
+    A NaN never crosses a limit, so without this check missing data would read as "within limits"."""
+    out = []
+    if not _finite(risk["portfolio"].get("var_1d_pct")):
+        out.append("portfolio 1-day VaR")
+    out += [f"{h['ticker']} weight" for h in risk["holdings"] if not _finite(h.get("weight"))]
+    return out
+
+
 def portfolio_reasons(settings, risk: dict, prev: dict | None = None) -> tuple[list[str], list[str]]:
     """(reasons to escalate, softer flags for the email) from this week's risk numbers and last week's."""
     c = cfg(settings)
     p = risk["portfolio"]
     reasons, flags = [], []
+    missing = missing_figures(risk)
+    if missing:
+        flags.append("Couldn't compute " + ", ".join(missing) + " (missing or too little price history), "
+                     "so those limits were not checked")
     if p["var_1d_pct"] > c["max_var_1d_pct"]:
         reasons.append(f"1-day VaR {p['var_1d_pct']:.1f}% is above the {c['max_var_1d_pct']:.1f}% limit")
     for h in risk["holdings"]:
@@ -90,7 +110,7 @@ def portfolio_reasons(settings, risk: dict, prev: dict | None = None) -> tuple[l
             reasons.append(f"{name} stocks are {w:.0f}% of the portfolio (limit {c['max_sector_weight_pct']:.0f}%)")
     if prev:
         pv = prev["portfolio"]["var_1d_pct"]
-        if pv and (p["var_1d_pct"] / pv - 1) * 100 >= c["var_jump_pct"]:
+        if _finite(pv) and pv and _finite(p["var_1d_pct"]) and (p["var_1d_pct"] / pv - 1) * 100 >= c["var_jump_pct"]:
             flags.append(f"1-day VaR jumped from {pv:.1f}% to {p['var_1d_pct']:.1f}% in a week")
     if not c["enabled"]:
         return [], flags + reasons

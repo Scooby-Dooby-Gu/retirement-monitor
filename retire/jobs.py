@@ -19,7 +19,14 @@ def run_check(settings: Settings, *, dry_run: bool = False, force: list[str] | N
     today = datetime.now(settings.tz).date()
     last_bar = closes.index[-1].date()
     if last_bar != today and not (ignore_closed or force):
-        return {"status": "market_closed", "last_bar": str(last_bar)}
+        if not market.nyse_open(today):
+            return {"status": "market_closed", "last_bar": str(last_bar)}
+        # A trading day (all checks run after the 9:30 open) with no price for today means the data
+        # sources are down or behind. "partial" keeps the slot open for the next tick, and the error
+        # triggers a failure email, instead of quietly recording a holiday.
+        return {"status": "partial", "last_bar": str(last_bar),
+                "errors": [f"no prices for today ({today}) yet; latest is {last_bar}. Yahoo and Finnhub "
+                           "may be down or late, so no alerts were checked."]}
 
     snap = portfolio.snapshot(settings, closes)
     positions = {h["ticker"]: h for h in snap["holdings"]}
@@ -202,7 +209,8 @@ def run_weekly(settings: Settings, *, dry_run: bool = False, closes=None, client
     html = notify.render("review.html", r=r, note=note, p_plan=plan, skipped=skipped, pending=pending,
                          usage_line=usage.summary_line(days=7), sectors=sector_weights(settings, r["risk"]),
                          limits=esc_cfg(settings))
-    subject = f"Weekly risk review: {'limit crossed' if r['reasons'] else 'within limits'}" + \
+    status = "limit crossed" if r["reasons"] else ("some risk figures missing" if r.get("missing") else "within limits")
+    subject = f"Weekly risk review: {status}" + \
         (f", Opus proposes {plan['decision']}" if plan else "")
     where = notify.deliver(subject, html, kind=f"weekly-{r['facts']['as_of']}", dry_run=dry_run)
     return {"status": "ok", "as_of": r["facts"]["as_of"], "reasons": r["reasons"], "flags": r["flags"],
@@ -214,18 +222,28 @@ def run_learn(settings: Settings, closes=None) -> dict:
     from . import learn
 
     closes = closes if closes is not None else market.fetch_closes(settings.all_symbols, period="2y")
-    return {"status": "ok"} | learn.run(settings, closes)
+    out = learn.run(settings, closes)
+    # learn.run never raises; turn its "error" into the errors list the scheduler checks, so a failed
+    # day is retried and reported instead of being recorded as done.
+    errors = [f"learning loop: {out['error']}"] if out.get("error") else []
+    return {"status": "partial" if errors else "ok", "errors": errors} | out
 
 
 def send_failure(settings: Settings, kind: str, error: str) -> None:
-    """At most one failure email per day, so a broken setup doesn't flood your inbox."""
+    """At most one failure email per job kind per day, so a broken setup doesn't flood your inbox.
+
+    Goes through deliver(), so if email itself is down the message waits in the outbox and is
+    retried every tick; the day is marked done only once it was sent or safely queued."""
     today = datetime.now(settings.tz).strftime("%Y-%m-%d")
+    slot = f"{today}:{kind}"
     with db.connect() as conn:
-        if db.any_run(conn, "failure_email", today):
+        if db.run_done(conn, "failure_email", slot):
             return
-        db.record_run(conn, "failure_email", today, "ok", kind)
     html = notify.render("failure.html", kind=kind, error=error[-3000:], when=today)
     try:
-        notify.send("Retirement monitor: needs attention", html, kind="failure")
-    except Exception:  # noqa: BLE001
-        log.exception("could not send failure email")
+        where = notify.deliver("Retirement monitor: needs attention", html, kind="failure")
+    except Exception as exc:  # noqa: BLE001  (e.g. the database itself is broken): try again next tick
+        log.exception("could not send or queue failure email")
+        where = f"failed: {type(exc).__name__}"
+    with db.connect() as conn:
+        db.record_run(conn, "failure_email", slot, "error" if where.startswith("failed") else "ok", where[:500])

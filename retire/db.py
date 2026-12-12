@@ -63,7 +63,7 @@ CREATE TABLE IF NOT EXISTS decisions (    -- SELL/HOLD calls from outside models
     alert_id   INTEGER NOT NULL REFERENCES alerts(id),
     model      TEXT NOT NULL,         -- our label, e.g. opus | gemini_neon | jev
     model_id   TEXT,                  -- provider's model id actually used
-    decision   TEXT,                  -- SELL | HOLD (NULL if the call failed)
+    decision   TEXT,                  -- SELL | TRIM | HOLD (NULL if the call failed; TRIM: agent only)
     p_sell     REAL,                  -- model's probability that the stock is lower at the horizon, 0..1
     p_lag_market REAL,                -- probability it does worse than the S&P 500 (prompt v2+)
     reasoning  TEXT,
@@ -137,6 +137,8 @@ def _migrate(conn) -> None:
     cols = {r[1] for r in conn.execute("PRAGMA table_info(decisions)")}
     if "p_lag_market" not in cols:
         conn.execute("ALTER TABLE decisions ADD COLUMN p_lag_market REAL")
+    if "sell_fraction" not in cols:   # share of the position a SELL/TRIM plan sells (agent), for the backtest
+        conn.execute("ALTER TABLE decisions ADD COLUMN sell_fraction REAL")
 
 
 def now_iso() -> str:
@@ -246,13 +248,33 @@ def all_alerts(conn) -> list[sqlite3.Row]:
     return conn.execute("SELECT * FROM alerts ORDER BY date, id").fetchall()
 
 
-def save_decision(conn, d: dict) -> None:
-    """Insert or replace the decision for (alert_id, model)."""
+def save_decision(conn, d: dict) -> bool:
+    """Save the decision for (alert_id, model). Returns False if it was kept out to protect an existing one.
+
+    - A failed call (decision None) never replaces a real answer.
+    - A backfill never replaces a live answer: the live call is the honest record of what the model said
+      at the time, so a redo can't quietly swap it for one made with hindsight.
+    - Otherwise the row is updated in place (same id), and its old scores and lesson are dropped because
+      they were about the previous answer.
+    """
     cols = ["alert_id", "model", "model_id", "decision", "p_sell", "p_lag_market", "reasoning", "mode", "prompt", "raw",
-            "error", "seconds", "created_at"]
+            "error", "seconds", "created_at", "sell_fraction"]
     d = d | {"created_at": now_iso()}
-    conn.execute(f"INSERT OR REPLACE INTO decisions({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
-                 [d.get(c) for c in cols])
+    old = conn.execute("SELECT id, mode, decision FROM decisions WHERE alert_id = ? AND model = ?",
+                       (d["alert_id"], d["model"])).fetchone()
+    if old is not None and old["decision"] is not None:
+        if d.get("decision") is None or (old["mode"] == "live" and d.get("mode") != "live"):
+            return False
+    if old is None:
+        conn.execute(f"INSERT INTO decisions({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                     [d.get(c) for c in cols])
+        return True
+    sets = [c for c in cols if c not in ("alert_id", "model")]
+    conn.execute(f"UPDATE decisions SET {', '.join(c + ' = ?' for c in sets)} WHERE id = ?",
+                 [d.get(c) for c in sets] + [old["id"]])
+    conn.execute("DELETE FROM call_scores WHERE decision_id = ?", (old["id"],))
+    conn.execute("DELETE FROM lessons WHERE decision_id = ?", (old["id"],))
+    return True
 
 
 def decisions_for(conn, alert_id: int) -> dict[str, sqlite3.Row]:

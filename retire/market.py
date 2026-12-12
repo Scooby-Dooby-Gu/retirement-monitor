@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import logging
+from datetime import date, timedelta
 
 import httpx
 import pandas as pd
@@ -13,6 +14,60 @@ from . import db
 from .config import env
 
 log = logging.getLogger(__name__)
+
+
+# --------------------------------------------------------------------------------------------
+# NYSE trading days (regular holidays only; one-off closures such as a national day of mourning
+# show up as "stale data" and cost one failure email)
+# --------------------------------------------------------------------------------------------
+
+def _easter(year: int) -> date:
+    """Gregorian Easter Sunday (anonymous Gregorian algorithm)."""
+    a, b, c = year % 19, year // 100, year % 100
+    d, e = b // 4, b % 4
+    g = (8 * b + 13) // 25
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = c // 4, c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    return date(year, month, (h + l - 7 * m + 114) % 31 + 1)
+
+
+def _nth_weekday(year: int, month: int, weekday: int, n: int) -> date:
+    """n-th weekday (Mon=0) of a month; n=-1 for the last one."""
+    if n > 0:
+        d = date(year, month, 1)
+        d += timedelta(days=(weekday - d.weekday()) % 7)
+        return d + timedelta(weeks=n - 1)
+    d = date(year + (month == 12), month % 12 + 1, 1) - timedelta(days=1)
+    return d - timedelta(days=(d.weekday() - weekday) % 7)
+
+
+def _observed(d: date) -> date | None:
+    """Saturday holidays move to Friday, Sunday ones to Monday. (NYSE skips a Saturday New Year's Day.)"""
+    if d.weekday() == 5:
+        return None if (d.month, d.day) == (1, 1) else d - timedelta(days=1)
+    return d + timedelta(days=1) if d.weekday() == 6 else d
+
+
+def nyse_holidays(year: int) -> set[date]:
+    days = [_observed(date(year, 1, 1)),
+            _nth_weekday(year, 1, 0, 3),                      # Martin Luther King Jr. Day
+            _nth_weekday(year, 2, 0, 3),                      # Washington's Birthday
+            _easter(year) - timedelta(days=2),                # Good Friday
+            _nth_weekday(year, 5, 0, -1),                     # Memorial Day
+            _observed(date(year, 6, 19)) if year >= 2022 else None,   # Juneteenth
+            _observed(date(year, 7, 4)),
+            _nth_weekday(year, 9, 0, 1),                      # Labor Day
+            _nth_weekday(year, 11, 3, 4),                     # Thanksgiving
+            _observed(date(year, 12, 25))]
+    return {d for d in days if d}
+
+
+def nyse_open(d: date) -> bool:
+    """True if the NYSE has a regular session on this date."""
+    return d.weekday() < 5 and d not in nyse_holidays(d.year)
 
 
 def _from_yfinance(symbols: list[str], period: str) -> pd.DataFrame:

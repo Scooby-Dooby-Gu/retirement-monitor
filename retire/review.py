@@ -74,7 +74,8 @@ def compute(settings, closes: pd.DataFrame) -> dict:
                    "one_sector": _pct(c["max_sector_weight_pct"])},
         "limits_crossed": reasons or "none",
     }
-    return {"risk": now, "prev": prev, "holdings": holdings, "facts": facts, "reasons": reasons, "flags": flags}
+    return {"risk": now, "prev": prev, "holdings": holdings, "facts": facts, "reasons": reasons, "flags": flags,
+            "missing": escalate.missing_figures(now)}
 
 
 def facts_text(facts: dict) -> str:

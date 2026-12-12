@@ -38,7 +38,7 @@ def score_calls(closes: pd.DataFrame) -> int:
     closes = closes.sort_index().ffill()
     n = 0
     with db.connect() as conn:
-        rows = conn.execute("SELECT d.id, d.decision, a.date, a.ticker FROM decisions d JOIN alerts a ON a.id = d.alert_id"
+        rows = conn.execute("SELECT d.id, d.decision, d.p_sell, a.date, a.ticker FROM decisions d JOIN alerts a ON a.id = d.alert_id"
                             " WHERE d.decision IS NOT NULL").fetchall()
         for r in rows:
             done = db.scores_for(conn, r["id"])
@@ -58,7 +58,9 @@ def score_calls(closes: pd.DataFrame) -> int:
                 if spy is not None and d in spy.index:
                     j = spy.index.get_loc(d)
                     spy_pct = (spy.iloc[j + h] / spy.iloc[j] - 1) * 100 if j + h < len(spy) else None
-                correct = (stock < 0) if r["decision"] == "SELL" else (stock >= 0)
+                # TRIM is scored on its forecast: right if the stock went the way p_sell leaned.
+                bearish = r["decision"] == "SELL" or (r["decision"] == "TRIM" and (r["p_sell"] or 0) >= 0.5)
+                correct = (stock < 0) if bearish else (stock >= 0)
                 db.save_score(conn, r["id"], h, float(stock), None if spy_pct is None else float(spy_pct), correct)
                 n += 1
     return n

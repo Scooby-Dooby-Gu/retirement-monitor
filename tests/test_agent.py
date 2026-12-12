@@ -154,6 +154,10 @@ def _alert(tmpdb, raw=-9.0):
         return db.get_alert(conn, aid)
 
 
+def plan_steps(plan) -> list[dict]:
+    return json.loads(plan["plan"])["plan"]["steps"]
+
+
 def test_agent_investigates_then_submits_plan(tmpdb):
     s, closes = _settings(), _closes()
     alert = _alert(tmpdb)
@@ -185,7 +189,10 @@ def test_agent_investigates_then_submits_plan(tmpdb):
         dec = db.decisions_for(conn, alert["id"])["opus_agent"]
         u = conn.execute("SELECT purpose, ref, alert_id FROM api_usage").fetchall()
     assert plan["status"] == "pending" and plan["decision"] == "TRIM"
-    assert dec["decision"] == "SELL" and dec["p_sell"] == 0.62
+    # The agent's own call is recorded (TRIM, not a SELL reconstructed from p_lower), with the share it sells.
+    assert dec["decision"] == "TRIM" and dec["p_sell"] == 0.62
+    sold = sum(st["shares"] for st in plan_steps(plan) if st["ticker"] == "AAA" and st["action"] in ("sell", "trim"))
+    assert 0 < dec["sell_fraction"] < 1 and dec["sell_fraction"] == pytest.approx(sold / 150, abs=1e-4)
     assert len(u) == 2 and all(r["purpose"] == "agent" and r["alert_id"] == alert["id"] for r in u)
     p = agent.plan_for_email(s, plan)
     assert p["plan"]["steps"][0]["account_name"] == "Owner A"

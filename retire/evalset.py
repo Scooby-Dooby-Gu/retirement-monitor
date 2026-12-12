@@ -28,9 +28,26 @@ def build(settings: Settings, out: Path, start: str = "2025-03-01", horizon: int
     closes.index = pd.to_datetime(closes.index)
     closes = closes.sort_index()
 
-    if out.exists():
-        out.unlink()
-    db.DB_PATH = out
+    out = Path(out).resolve()
+    live = {Path(DB_PATH).resolve(), Path(db.DB_PATH).resolve()}
+    if out in live:
+        raise ValueError(f"refusing to overwrite the live database {out}; pick another --out")
+    # Build into a temporary file and swap it in at the end, so a failed build leaves the old one intact.
+    tmp = out.with_name(out.name + ".building")
+    if tmp.exists():
+        tmp.unlink()
+    prev_db = db.DB_PATH
+    db.DB_PATH = tmp
+    try:
+        info = _fill(settings, closes, rows, start, horizon, limit)
+    finally:
+        db.DB_PATH = prev_db
+    tmp.replace(out)
+    return {"path": str(out)} | info
+
+
+def _fill(settings: Settings, closes: pd.DataFrame, rows: list, start: str, horizon: int,
+          limit: int | None) -> dict:
     d = settings.detector
     events = []
     for t in settings.tickers:
@@ -59,8 +76,7 @@ def build(settings: Settings, out: Path, start: str = "2025-03-01", horizon: int
                                 round(r["abnormal_pct"], 2), round(r["z"], 2), True, {"historical": True})
             at = pd.Timestamp(f"{day:%Y-%m-%d} 15:45", tz=settings.tz).tz_convert("UTC")
             conn.execute("UPDATE alerts SET created_at = ? WHERE id = ?", (at.isoformat(), aid))
-    db.DB_PATH = DB_PATH
     up = sum(1 for e in events if e[2]["raw_pct"] > 0)
-    return {"path": str(out), "cases": len(events), "up": up, "down": len(events) - up,
+    return {"cases": len(events), "up": up, "down": len(events) - up,
             "first": events[0][0].strftime("%Y-%m-%d") if events else None,
             "last": events[-1][0].strftime("%Y-%m-%d") if events else None}
