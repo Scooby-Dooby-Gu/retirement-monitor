@@ -102,7 +102,8 @@ def triage(move: Move, name: str, llm_cfg: dict, triage_cfg: dict) -> dict:
     items = news.gather(move.ticker, name, triage_cfg["news_lookback_days"], triage_cfg["max_headlines"])
     result: dict = {"items": [it.to_dict() for it in items], "llm": None, "error": None}
     try:
-        t, meta = llm.structured(llm_cfg, SYSTEM, _prompt(move, name, items), Triage, check=_check(items))
+        t, meta = llm.structured(llm_cfg, SYSTEM, _prompt(move, name, items), Triage, check=_check(items),
+                                 purpose="triage", ticker=move.ticker)
         result["llm"] = t.model_dump() | {"meta": meta}
         result["sources"] = [items[i].to_dict() for i in t.source_ids[:3]]
     except llm.LLMError as exc:

@@ -110,7 +110,7 @@ def _check(facts: str):
 def write_note(review: dict, llm_cfg: dict) -> tuple[WeeklyNote | None, str | None]:
     facts = facts_text(review["facts"])
     try:
-        note, meta = llm.structured(llm_cfg, SYSTEM, f"FACTS:\n{facts}", WeeklyNote, check=_check(facts))
+        note, meta = llm.structured(llm_cfg, SYSTEM, f"FACTS:\n{facts}", WeeklyNote, check=_check(facts), purpose="review")
         log.info("weekly note written by %s", meta)
         return note, None
     except llm.LLMError as exc:

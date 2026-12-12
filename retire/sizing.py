@@ -9,7 +9,13 @@ never from the model. Each method answers "how many shares of this holding shoul
                       (marginal-contribution-to-risk budgeting, as allocators use)
   inverse_volatility  sell down to its inverse-volatility weight: each holding sized so calmer stocks get more
                       room and volatile ones less (a simple risk-parity rule)
+  inverse_volatility_fast      the same, volatility as a zero-mean EWMA with a 20-day half-life (Harvey et al. 2018)
+  inverse_volatility_downside  the same, volatility from down days only (semi-deviation x sqrt 2, past year;
+                      Wang & Yan 2021)
   var_limit           sell until the portfolio's 1-day 95% VaR is back under the limit
+  vol_spike           sell until the portfolio's recent volatility (exponentially weighted, 20-day half-life) is
+                      back down to its own past-year volatility: trims only when risk has jumped (Harvey et al.
+                      2018; Moreira & Muir 2017; tested in retire/vol_backtest.py as rel_ewma20)
   tolerance_band      sell back to a target weight you set, once it drifts past a relative band (default 20%)
   scale_out_N         sell a fixed fraction (1/4, 1/3, 1/2): staged exits when the direction is unclear
   exit                sell everything
@@ -29,8 +35,9 @@ from .config import Settings
 from .portfolio import combined_holdings
 
 DEFAULTS = {
-    "methods": ["cap_to_limit", "sector_cap", "risk_budget", "inverse_volatility", "var_limit", "tolerance_band",
-                "scale_out", "exit"],
+    "methods": ["cap_to_limit", "sector_cap", "risk_budget", "inverse_volatility", "inverse_volatility_fast",
+                "inverse_volatility_downside", "var_limit", "vol_spike",
+                "tolerance_band", "scale_out", "exit"],
     "max_risk_share_pct": 25.0,
     "scale_out_fractions": [0.25, 0.33, 0.5],
     "target_weights": {},          # e.g. {TGT: 20, META: 20}; enables tolerance_band for those tickers
@@ -61,6 +68,10 @@ class Book:
         self.price = {t: float((prices or {}).get(t, last[t])) for t in self.tickers}
         self.cash = sum(settings.cash.values())
         self.vol = {t: float(self.rets[t].std() * math.sqrt(252)) for t in self.tickers}
+        self.vol_fast = {t: math.sqrt(float((self.rets[t] ** 2).ewm(halflife=20).mean().iloc[-1]) * 252)
+                         for t in self.tickers}
+        self.vol_down = {t: math.sqrt(float((np.minimum(self.rets[t], 0) ** 2).mean()) * 2 * 252)
+                         for t in self.tickers}
 
     def metrics(self, ticker: str, sell: float) -> dict:
         qty = dict(self.qty)
@@ -78,8 +89,11 @@ class Book:
         port = sum(qty[t] * self.hist[t] for t in self.tickers) + cash
         pr = port.pct_change().dropna()
         var = float(-np.quantile(pr, 0.05) * 100) if len(pr) > 20 else float("nan")
+        # Recent volatility: zero-mean EWMA of daily returns, 20-day half-life (Harvey et al. 2018's default).
+        fast = math.sqrt(float((pr ** 2).ewm(halflife=20).mean().iloc[-1]) * 252) * 100 if len(pr) > 20 else float("nan")
         return {"weight_pct": float(w[i] * 100), "share_of_risk_pct": float(contrib[i]), "sector_weight_pct": float(sector_w),
-                "portfolio_var95_1d_pct": var, "portfolio_vol_pct": math.sqrt(var_p) * 100}
+                "portfolio_var95_1d_pct": var, "portfolio_vol_pct": math.sqrt(var_p) * 100,
+                "portfolio_vol_recent_pct": fast}
 
     def shares_for(self, ticker: str, ok) -> int | None:
         """Fewest whole shares to sell so that ok(metrics) is true (binary search; metrics move one way).
@@ -150,16 +164,29 @@ def candidates(settings: Settings, closes: pd.DataFrame, ticker: str, prices: di
         cap = c["max_risk_share_pct"]
         add("risk_budget", b.shares_for(ticker, lambda m: m["share_of_risk_pct"] <= cap),
             f"sell until it carries at most {cap:.0f}% of the portfolio's total risk")
-    if "inverse_volatility" in methods:
-        inv = {t: 1 / v for t, v in b.vol.items() if v > 0}
-        invested = sum(b.qty[t] * b.price[t] for t in b.tickers)
+    invested = sum(b.qty[t] * b.price[t] for t in b.tickers)
+    for name, vols, how in [("inverse_volatility", b.vol, "past-year volatility"),
+                            ("inverse_volatility_fast", b.vol_fast, "recent volatility, 20-day half-life"),
+                            ("inverse_volatility_downside", b.vol_down, "past-year downside volatility")]:
+        if name not in methods:
+            continue
+        inv = {t: 1 / v for t, v in vols.items() if v > 0}
+        if ticker not in inv:
+            add(name, None, "inverse-volatility weight")
+            continue
         target = inv[ticker] / sum(inv.values()) * invested / (invested + b.cash) * 100
-        add("inverse_volatility", b.shares_for(ticker, lambda m: m["weight_pct"] <= target + 1e-9),
-            f"sell down to its inverse-volatility weight, {target:.1f}% (more volatile = smaller)")
+        add(name, b.shares_for(ticker, lambda m, x=target: m["weight_pct"] <= x + 1e-9),
+            f"sell down to its inverse-volatility weight by {how}, {target:.1f}% (more volatile = smaller)")
     if "var_limit" in methods:
         cap = lim["max_var_1d_pct"]
         add("var_limit", b.shares_for(ticker, lambda m: m["portfolio_var95_1d_pct"] <= cap),
             f"sell until the portfolio's 1-day 95% VaR is under {cap:.1f}%")
+    if "vol_spike" in methods:
+        cap = now["portfolio_vol_pct"]
+        add("vol_spike", b.shares_for(ticker, lambda m: m["portfolio_vol_recent_pct"] <= cap + 1e-9),
+            f"sell until the portfolio's recent volatility ({now['portfolio_vol_recent_pct']:.1f}% now) is back to "
+            f"its past-year level, {cap:.1f}%",
+            None if now["portfolio_vol_recent_pct"] <= cap else "risk has jumped; only this holding's sale counts")
     if "tolerance_band" in methods and ticker in (c["target_weights"] or {}):
         tgt = float(c["target_weights"][ticker])
         upper = tgt * (1 + c["band_relative_pct"] / 100)
@@ -176,7 +203,7 @@ def candidates(settings: Settings, closes: pd.DataFrame, ticker: str, prices: di
             "limits": {"holding_pct": lim["max_holding_weight_pct"], "sector_pct": lim["max_sector_weight_pct"],
                        "var_1d_pct": lim["max_var_1d_pct"], "risk_share_pct": c["max_risk_share_pct"]},
             "methods": out,
-            "how_to_use": "Pick the method whose rule fits the situation and name it in submit_answer as "
-                          "sizing_method. The plan uses that method's share counts. A method showing 0 shares "
+            "how_to_use": "Pick the method whose rule fits the situation and name it in the plan "
+                          "step's method. The plan uses that method's share counts. A method showing 0 shares "
                           "means its rule is already met. A method with feasible: false can't be met by selling this "
                           "holding alone and can't be used."}

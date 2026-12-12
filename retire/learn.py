@@ -9,13 +9,14 @@ or two-sentence lesson about it (cheap: low effort, a few hundred tokens). The a
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import time
 
 import pandas as pd
 
-from . import db, news_prior, usage
+from . import db, llmlog, news_prior, usage
 from .config import Settings, env
 
 log = logging.getLogger(__name__)
@@ -101,10 +102,15 @@ def write_lessons(settings: Settings, client=None, limit: int = 10) -> int:
     for r, scores in todo:
         try:
             t0 = time.monotonic()
-            resp = client.messages.create(
-                model=model, max_tokens=4000, system=LESSON_SYSTEM, thinking={"type": "adaptive"},
-                output_config={"effort": "low", "format": {"type": "json_schema", "schema": LESSON_SCHEMA}},
-                messages=[{"role": "user", "content": _lesson_prompt(r, scores)}])
+            body = dict(model=model, max_tokens=4000, system=LESSON_SYSTEM, thinking={"type": "adaptive"},
+                        output_config={"effort": "low", "format": {"type": "json_schema", "schema": LESSON_SCHEMA}},
+                        messages=[{"role": "user", "content": _lesson_prompt(r, scores)}])
+            with llmlog.call("anthropic", model, "lesson", system=LESSON_SYSTEM, prompt=body["messages"][0]["content"],
+                             request=body, ref=f"lesson:{r['id']}", alert_id=r["alert_id"], ticker=r["ticker"],
+                             settings={"effort": "low", "max_tokens": 4000, "thinking": "adaptive"}) as lc:
+                resp = client.messages.create(**body)
+                with contextlib.suppress(Exception):  # a test double may not look like an SDK response
+                    lc.anthropic(resp)
             usage.record(resp.model, resp.usage, "lesson", ref=f"lesson:{r['id']}", alert_id=r["alert_id"],
                          seconds=round(time.monotonic() - t0, 1))
             if resp.stop_reason != "end_turn":

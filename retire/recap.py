@@ -79,7 +79,7 @@ def _number_check(facts: str):
 def write_narrative(stats: dict, alerts: list[dict], llm_cfg: dict) -> tuple[Narrative | None, str | None]:
     facts = facts_text(stats, alerts)
     try:
-        n, meta = llm.structured(llm_cfg, SYSTEM, f"FACTS:\n{facts}", Narrative, check=_number_check(facts))
+        n, meta = llm.structured(llm_cfg, SYSTEM, f"FACTS:\n{facts}", Narrative, check=_number_check(facts), purpose="recap")
         log.info("recap narrative written by %s", meta)
         return n, None
     except llm.LLMError as exc:

@@ -84,6 +84,51 @@ alerts, no news) and count a repeat SELL of a stock already sold as no trade.
 - Backtest: alert before 4pm ET = sold at that day's close, later = next day's open. "Value added" is dollars
   saved versus holding, at today's share counts. Jev gives probabilities, not written reasoning.
 
+## Process flow
+
+Who does each step: gray = code only, green = Gemma (local), purple = Claude Opus, yellow = trigger.
+`launchd` runs `retire tick` every 15 minutes; times are Eastern.
+
+```mermaid
+flowchart LR
+    classDef trig fill:#fff3b0,stroke:#b59b00,color:#222
+    classDef code fill:#e6e6e6,stroke:#777,color:#222
+    classDef gemma fill:#d4f0d4,stroke:#3a8a3a,color:#222
+    classDef opus fill:#e4d7f5,stroke:#6b44a8,color:#222
+
+    T1([Swing check<br/>weekdays every 15 min<br/>09:45-15:45 and 16:15]):::trig --> D[Detector<br/>z >= 2.5 vs sector ETF<br/>and move >= 4%]:::code
+    D --> G[Gemma triage<br/>news summary, event tags,<br/>does news explain the move?]:::gemma
+    D --> M[Momentum rule<br/>SELL a drop below<br/>its 50-day average]:::code
+    D --> O1[Opus one-shot<br/>SELL / HOLD with<br/>the trend brief]:::opus
+    M --> EA[/Email: alert/]:::code
+    O1 --> EA
+    G --> EA
+    G --> X{Escalate?<br/>move >= 8%, serious tag,<br/>Gemma unsure, limit crossed}:::code
+    X -- yes --> A[Opus agent<br/>up to 10 tool turns,<br/>research brief in prompt]:::opus
+    A --> S[Sizing applied in code<br/>shares from the chosen method]:::code
+    S --> EP[/Email: Opus plan<br/>you approve or reject;<br/>nothing is traded/]:::code
+
+    T2([Trend<br/>trading days 16:30]):::trig --> R[Market regime and buy-back]:::code --> ER[/Email: regime or buy-back/]:::code
+    T3([Learning<br/>weekdays 16:45]):::trig --> L[Score calls at 5 and 20 days;<br/>Opus writes lessons]:::opus --> PC[(Lessons for past_calls)]:::code
+    T4([Weekly review<br/>Fridays 17:00]):::trig --> W[Risk numbers + Gemma note;<br/>limits can escalate]:::gemma --> EW[/Email: weekly review/]:::code
+    W -. limit crossed .-> X
+    T5([Monthly recap<br/>the 1st, 08:00]):::trig --> RC[Facts from code,<br/>narrative by Gemma]:::gemma --> EM[/Email: monthly recap/]:::code
+```
+
+Tools the Opus agent can call (it chooses which, up to 10 turns):
+
+| Tool | What it gives Opus |
+|---|---|
+| `price_history` | closes vs sector ETF and S&P 500; 5/20/60/250-day changes; distance from the 52-week high |
+| `news` | recent headlines (Google News, Finnhub) and 8-K/6-K filings |
+| `sec_filings` | SEC 8-K/6-K filings, with what each item means |
+| `portfolio_risk` | weights, volatility, beta, VaR, share of risk, drawdown, sector weights |
+| `past_calls` | earlier calls by Opus and the other models, their 5/20-day outcomes, and lessons |
+| `sizing` | shares to sell per method: cap_to_limit, sector_cap, risk_budget, inverse_volatility (also `_fast`, `_downside`), var_limit, vol_spike, tolerance_band, scale_out_25/33/50, exit |
+| `trend_signals` | trend strength (Lemperiere et al. 2014) and a turning-point flag (Wood et al. 2021): readings, not rules |
+| `read_paper` | the research library behind the brief: citation, key finding and full-text sections (`retire papers`) |
+| `submit_answer` | the final SELL / TRIM / HOLD and plan, naming one sizing method per sell step |
+
 ## Three tiers: code, Gemma, Opus
 
 ```
@@ -106,10 +151,14 @@ threshold), a serious news tag, Gemma unsure, or a limit crossed (1-day VaR 4%, 
 .venv/bin/python -m retire learn --show             # how past calls did at 5 and 20 days, and Opus's lessons
 .venv/bin/python -m retire usage                    # Opus tokens and cost: all time, by purpose, by month
 .venv/bin/python -m retire usage --month 2026-12
+.venv/bin/python -m retire llm-log                  # every model call (all providers): spend by model and purpose, last 30 days
+.venv/bin/python -m retire llm-log --by run --days 7  # which runs (backtests, alert jobs) cost what
+.venv/bin/python -m retire llm-log --recent 20        # the last 20 calls; then --show ID for prompt, reasoning, answer
+.venv/bin/python -m retire llm-log --backfill         # import older SELL/HOLD calls saved in data/*.db
 ```
 
 - Opus never picks share counts itself: it chooses a sizing method (risk budget, inverse volatility, a limit,
-  scale out by 1/4, 1/3 or 1/2, or exit) and code computes the shares. Methods and limits: `config.yaml` `sizing`.
+  a volatility spike, scale out by 1/4, 1/3 or 1/2, or exit) and code computes the shares. Methods and limits: `config.yaml` `sizing`.
 - The alert email goes out first, noting when Opus is taking a closer look; its plan follows in a second email.
 - Every Opus call is logged with its tokens and cost (prices in `config.yaml` `anthropic_pricing`). The
   weekly review and the monthly recap include a one-line usage summary.

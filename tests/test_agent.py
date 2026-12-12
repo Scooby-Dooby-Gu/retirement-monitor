@@ -365,6 +365,21 @@ def test_sizing_methods_meet_their_rules_with_fewest_shares():
     assert m["inverse_volatility"]["after"]["weight_pct"] < c["now"]["weight_pct"]
 
 
+def test_vol_spike_sells_only_when_recent_vol_is_above_the_past_year():
+    from retire import sizing
+    s = _settings()
+    closes = _closes()
+    jump = np.random.default_rng(7).normal(0, 0.05, 25)           # AAA turns wild over the last 25 days
+    closes.loc[closes.index[-25:], "AAA"] = closes["AAA"].iloc[-26] * np.cumprod(1 + jump)
+    c = sizing.candidates(s, closes, "AAA")
+    m = c["methods"]["vol_spike"]
+    assert c["now"]["portfolio_vol_recent_pct"] > c["now"]["portfolio_vol_pct"]
+    assert m["shares_to_sell"] > 0
+    assert m["after"]["portfolio_vol_recent_pct"] <= c["now"]["portfolio_vol_pct"] + 0.05
+    b = sizing.Book(s, closes)
+    assert b.metrics("AAA", m["shares_to_sell"] - 1)["portfolio_vol_recent_pct"] > c["now"]["portfolio_vol_pct"]
+
+
 def test_opus_cannot_invent_share_counts(tmpdb):
     s, closes = _settings(max_holding_weight_pct=99), _closes()
     zero = ANSWER | {"plan": ANSWER["plan"] | {"steps": [{"ticker": "AAA", "action": "trim", "method": "cap_to_limit",
@@ -382,3 +397,22 @@ def test_opus_cannot_invent_share_counts(tmpdb):
     steps = out["answer"].plan.steps
     assert [(x.account, x.shares, x.method) for x in steps] == [("A", 33.0, "scale_out_33"), ("B", 17.0, "scale_out_33")]
     assert "AAA" in out["plan"]["sizing"]
+
+
+def test_inverse_volatility_variants_and_trend_signals():
+    from retire import signals, sizing
+    s = _settings()
+    m = sizing.candidates(s, _closes(), "AAA")["methods"]
+    for name in ["inverse_volatility", "inverse_volatility_fast", "inverse_volatility_downside"]:
+        assert m[name]["shares_to_sell"] is not None and "inverse-volatility weight" in m[name]["rule"], name
+    up = pd.Series(100 * 1.01 ** np.arange(400), index=pd.bdate_range("2024-01-01", periods=400))
+    sig = signals.trend_signals(up)
+    assert sig["trend_strength"]["s"] > 0 and 0 < sig["trend_strength"]["saturated"] <= 1
+    assert sig["turning_point"]["flag"] is False
+    fall = up.iloc[-1] * 0.99 ** np.arange(1, 30)                       # a month of 1% daily drops
+    turned = pd.Series(np.concatenate([up.to_numpy(), fall]), index=pd.bdate_range("2024-01-01", periods=429))
+    assert signals.trend_signals(turned)["turning_point"]["flag"] is True
+    box = agent.Toolbox(s, _closes())
+    out, err = box.run("trend_signals", {"ticker": "AAA"})
+    assert not err and "trend_strength" in out
+    assert any(t["name"] == "trend_signals" for t in agent.TOOLS)

@@ -784,7 +784,10 @@ step; code replaces the step with that method's shares, and rejects an unknown m
 | `sector_cap` | until the sector is under its limit (45%) | correlated positions treated as one bet |
 | `risk_budget` | until the holding carries at most 25% of portfolio risk | marginal contribution to risk budgeting |
 | `inverse_volatility` | down to its 1/volatility weight | naive risk parity / volatility-adjusted sizing |
+| `inverse_volatility_fast` | the same, volatility as an EWMA with a 20-day half-life | Harvey et al. 2018 |
+| `inverse_volatility_downside` | the same, volatility from down days only | Wang & Yan 2021 |
 | `var_limit` | until portfolio 1-day 95% VaR is under 4% | VaR limits |
+| `vol_spike` | until the portfolio's recent volatility (EWMA, 20-day half-life) is back to its past-year level | volatility targeting (Harvey et al. 2018; Moreira & Muir 2017) |
 | `tolerance_band` | back to a target weight once 20% (relative) above it; needs `sizing.target_weights` | threshold rebalancing (Daryanani; Vanguard) |
 | `scale_out_25/33/50` | a fixed fraction | staged exits when direction is unclear |
 | `exit` | everything | thesis broken |
@@ -792,3 +795,37 @@ step; code replaces the step with that method's shares, and rejects an unknown m
 Kelly sizing was left out: it needs an expected return, and Opus's probabilities sit near 50%, which would make
 Kelly sizes mostly noise. Example (TEAM, Nov 6 alert, 100 shares): risk_budget 12, scale_out_25 25,
 scale_out_33 33, inverse_volatility 44, scale_out_50 50; cap_to_limit, sector_cap and var_limit 0 (not breached).
+
+Methods from the papers were tested before being offered (`python -m retire.vol_backtest --db data/trend_2000.db
+--periods`, `python -m retire.signal_backtest --db data/trend_2000.db`). Measuring volatility faster or from down days
+only landed close to the 252-day standard deviation (Sharpe 0.68-0.69 on the holdings since 2001); the sample is too
+small to rank them, so all three are offered. Scaling the whole book by recent over past-year volatility helped
+(Sharpe 0.75 vs 0.72, worst drop -52.5% vs -63.4%): `vol_spike`. The agent's `trend_signals` tool (`signals.py`)
+gives Lemperiere's trend strength (with the paper's tanh saturation, s* = 0.89) and a turning-point flag (1-month
+return against the 12-month trend, a proxy for Wood et al. 2021). Neither separated good months from bad on our
+holdings in about 5,500 overlapping stock-months, which the brief tells the agent.
+
+### 11.7 Research brief and paper library (`playbook.py`, `papers.py`)
+
+The models may not have read the papers behind these methods, so every prompt carries a short brief: what each
+trend rule and sizing method does, when the research supports it, its failure modes and our backtest numbers.
+Every line names its source: a paper id from `retire/papers.yaml`, `[backtest]` (our 2000-2026 study) or
+`[code]`. The Opus agent gets the whole brief in its cached system prompt plus a `read_paper` tool (library list,
+a paper's outline, or up to 12,000 characters of a section); its calls are recorded in each turn's model-call log
+entry (`settings.tool_calls`). The one-shot SELL/HOLD models (Opus, Neon, Astra, Jev) get the trend half,
+since they don't size, and no tool; their prompt version is tagged with the brief version (e.g. `v1+b2`) so the scoreboard keeps
+calls with and without the brief apart. Turn it off with `decisions.brief: false`. Full texts live in
+`data/papers/` (`retire papers fetch`; SSRN PDFs must be saved by hand).
+
+
+## Model-call log (retire/llmlog.py)
+
+Every call to every model (local Gemma, Anthropic, Gemini, OpenRouter chat and decisions) is written,
+successful or not, to `data/llm_log/calls-YYYY-MM.jsonl` (appended first) and to the `llm_calls` table in
+`data/llm_log/llm_log.db`: run id and command line, purpose, caller, alert and ticker, provider, model,
+settings (effort, max_tokens, temperature), system prompt, prompt, full request body, answer text, readable
+reasoning, full raw response, token counts (input, cached, output, reasoning), cost and where it came from
+(OpenRouter's own figure, computed from `anthropic_pricing` / `llm_pricing`, local, or unpriced), latency
+and error. The log ignores `--db`, so backtests against eval databases land in the same place and survive
+rebuilds. Headers are never logged; key values and key-shaped strings are scrubbed; inline images are
+replaced by their size. `api_usage` (usage.py) stays as the Opus budget ledger used by escalation.

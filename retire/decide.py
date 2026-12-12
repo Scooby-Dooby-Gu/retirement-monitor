@@ -27,7 +27,7 @@ import httpx
 import pandas as pd
 from pydantic import BaseModel, Field
 
-from . import analytics, db
+from . import analytics, db, llmlog, playbook
 from .config import Settings, env
 from .momentum import momentum_call  # the free rule shown next to Opus (provider "rule")
 from .portfolio import combined_holdings
@@ -236,7 +236,22 @@ def render_prompt_v2(c: dict) -> str:
             f"\n\nEstimate p_lower and p_lag_market for the next {HORIZON_DAYS} trading days and make the call.")
 
 
-def build_request(c: dict, version: str) -> dict:
+def build_request(c: dict, version: str, brief: bool = False) -> dict:
+    """The request for one prompt version. brief=True adds the research brief (playbook.for_decisions) to the
+    system prompt (and to Jev's state) and tags the version, e.g. v1+b1, so the scoreboard keeps them apart."""
+    req = _build_request(c, version)
+    if brief:
+        text = playbook.for_decisions()
+        req["system"] = req["system"] + "\n\n" + text
+        if isinstance(req["jev_state"], str):
+            req["jev_state"] = req["jev_state"] + "\n\n" + text
+        else:
+            req["jev_state"] = dict(req["jev_state"], research_brief=text)
+        req["base_version"], req["version"] = version, f"{version}+{playbook.BRIEF_VERSION}"
+    return req
+
+
+def _build_request(c: dict, version: str) -> dict:
     if version == "v1":
         return {"ctx": c, "version": "v1", "system": SYSTEM, "user": render_prompt(c), "schema": SCHEMA, "parse": Decision,
                 "jev_state": SYSTEM + "\n\n" + render_prompt(c),
@@ -268,16 +283,19 @@ def _call_anthropic(cfg: dict, req: dict, timeout: float):
     import anthropic  # imported here so the rest of the app runs without the package
 
     client = anthropic.Anthropic(api_key=env("ANTHROPIC_API_KEY"), timeout=timeout)
-    resp = client.messages.create(
-        model=cfg["model"], max_tokens=16000, system=req["system"],
-        thinking={"type": "adaptive"},
-        output_config={"effort": cfg.get("effort", "high"), "format": {"type": "json_schema", "schema": req["schema"]}},
-        messages=[{"role": "user", "content": req["user"]}],
-    )
-    if resp.stop_reason == "refusal":
-        raise RuntimeError(f"model declined: {getattr(resp, 'stop_details', None)}")
-    text = next((b.text for b in resp.content if b.type == "text"), "")
-    return _norm(req["parse"].model_validate_json(text)), resp.model, resp.model_dump_json()
+    body = dict(model=cfg["model"], max_tokens=16000, system=req["system"],
+                thinking={"type": "adaptive"},
+                output_config={"effort": cfg.get("effort", "high"), "format": {"type": "json_schema", "schema": req["schema"]}},
+                messages=[{"role": "user", "content": req["user"]}])
+    with llmlog.call("anthropic", cfg["model"], "decision", system=req["system"], prompt=req["user"], request=body,
+                     settings={"effort": cfg.get("effort", "high"), "max_tokens": 16000, "thinking": "adaptive",
+                               "prompt": req["version"]}) as lc:
+        resp = client.messages.create(**body)
+        lc.anthropic(resp)
+        if resp.stop_reason == "refusal":
+            raise RuntimeError(f"model declined: {getattr(resp, 'stop_details', None)}")
+        text = next((b.text for b in resp.content if b.type == "text"), "")
+        return _norm(req["parse"].model_validate_json(text)), resp.model, resp.model_dump_json()
 
 
 def _call_gemini(cfg: dict, req: dict, timeout: float):
@@ -288,14 +306,32 @@ def _call_gemini(cfg: dict, req: dict, timeout: float):
         "generationConfig": {"responseMimeType": "application/json", "responseJsonSchema": req["schema"]},
     }
     headers = {"x-goog-api-key": env("GEMINI_API_KEY")}
-    resp = httpx.post(url, json=body, headers=headers, timeout=timeout)
-    if resp.status_code == 400 and "responseJsonSchema" in resp.text:
+    logged = dict(system=req["system"], prompt=req["user"], settings={"prompt": req["version"]})
+
+    def attempt():
+        with llmlog.call("gemini", cfg["model"], "decision", request=body, **logged) as lc:
+            resp = httpx.post(url, json=body, headers=headers, timeout=timeout)
+            lc.http(resp)
+            if resp.status_code == 400 and "responseJsonSchema" in resp.text:
+                lc.fail("400: responseJsonSchema not supported; retrying with the schema in the prompt")
+                return None
+            resp.raise_for_status()
+            data = resp.json()
+            lc.gemini(data)
+            return _parse_gemini(cfg, req, data)
+
+    out = attempt()
+    if out is None:
         # Older API surface: put the schema in the prompt instead; validation below still enforces it.
         body["generationConfig"] = {"responseMimeType": "application/json"}
         body["contents"][0]["parts"][0]["text"] += "\n\nRespond with JSON matching: " + json.dumps(req["schema"])
-        resp = httpx.post(url, json=body, headers=headers, timeout=timeout)
-    resp.raise_for_status()
-    data = resp.json()
+        out = attempt()
+        if out is None:
+            raise RuntimeError("Gemini rejected the JSON schema twice")
+    return out
+
+
+def _parse_gemini(cfg: dict, req: dict, data: dict):
     cand = (data.get("candidates") or [{}])[0]
     parts = cand.get("content", {}).get("parts", [])
     text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
@@ -317,10 +353,18 @@ def _call_openrouter_decisions(cfg: dict, req: dict, timeout: float):
             "criteria": {"WORSE": "The stock's return is below the S&P 500's.",
                          "BETTER": "The stock's return is equal to or above the S&P 500's."}}
     body = {"model": cfg["model"], "state": req["jev_state"], "questions": questions}
-    resp = httpx.post("https://openrouter.ai/api/alpha/decisions", json=body, timeout=timeout,
-                      headers={"Authorization": f"Bearer {env('OPENROUTER_API_KEY')}"})
-    resp.raise_for_status()
-    data = resp.json()
+    with llmlog.call("openrouter_decisions", cfg["model"], "decision", prompt=req["jev_state"], request=body,
+                     settings={"prompt": req["version"]}) as lc:
+        resp = httpx.post("https://openrouter.ai/api/alpha/decisions", json=body, timeout=timeout,
+                          headers={"Authorization": f"Bearer {env('OPENROUTER_API_KEY')}"})
+        lc.http(resp)
+        resp.raise_for_status()
+        data = resp.json()
+        lc.openrouter_decisions(data)
+        return _parse_jev(cfg, data)
+
+
+def _parse_jev(cfg: dict, data: dict):
     answers = data.get("answers", data)
     a = answers.get("action") or {}
     if a.get("type") == "refusal" or "choice" not in a:
@@ -338,19 +382,28 @@ def _call_openrouter_decisions(cfg: dict, req: dict, timeout: float):
 
 def _call_openrouter_chat(cfg: dict, req: dict, timeout: float):
     """Any chat model on OpenRouter (e.g. openai/gpt-6.3-astra), same prompt and JSON schema as Opus."""
-    r = httpx.post("https://openrouter.ai/api/v1/chat/completions", timeout=timeout,
-                   headers={"Authorization": f"Bearer {env('OPENROUTER_API_KEY')}"},
-                   json={"model": cfg["model"], "max_tokens": 16000,
-                         "reasoning": {"effort": cfg.get("effort", "high")},
-                         "usage": {"include": True},
-                         "response_format": {"type": "json_schema",
-                                             "json_schema": {"name": "decision", "strict": True, "schema": req["schema"]}},
-                         "messages": [{"role": "system", "content": req["system"]},
-                                      {"role": "user", "content": req["user"]}]})
-    r.raise_for_status()
-    data = r.json()
-    text = data["choices"][0]["message"]["content"] or ""
-    return _norm(req["parse"].model_validate_json(text)), data.get("model", cfg["model"]), json.dumps(data)
+    # Thinking: either an effort level, or (reasoning_max_tokens) a hard token budget; OpenRouter takes one.
+    reasoning = ({"max_tokens": int(cfg["reasoning_max_tokens"])} if cfg.get("reasoning_max_tokens")
+                 else {"effort": cfg.get("effort", "high")})
+    max_tokens = int(cfg.get("max_tokens", 16000))   # thinking + answer; keep room for the JSON after thinking
+    body = {"model": cfg["model"], "max_tokens": max_tokens,
+            "reasoning": reasoning,
+            "usage": {"include": True},
+            "response_format": {"type": "json_schema",
+                                "json_schema": {"name": "decision", "strict": True, "schema": req["schema"]}},
+            "messages": [{"role": "system", "content": req["system"]},
+                         {"role": "user", "content": req["user"]}]}
+    with llmlog.call("openrouter_chat", cfg["model"], "decision", system=req["system"], prompt=req["user"],
+                     request=body, settings={**reasoning, "max_tokens": max_tokens,
+                                             "prompt": req["version"]}) as lc:
+        r = httpx.post("https://openrouter.ai/api/v1/chat/completions", timeout=timeout,
+                       headers={"Authorization": f"Bearer {env('OPENROUTER_API_KEY')}"}, json=body)
+        lc.http(r)
+        r.raise_for_status()
+        data = r.json()
+        lc.openai_chat(data)
+        text = data["choices"][0]["message"]["content"] or ""
+        return _norm(req["parse"].model_validate_json(text)), data.get("model", cfg["model"]), json.dumps(data)
 
 
 PROVIDERS = {"anthropic": _call_anthropic, "gemini": _call_gemini, "openrouter_decisions": _call_openrouter_decisions,
@@ -372,7 +425,7 @@ def ask_one(label: str, cfg: dict, req: dict | str, timeout: float = 120) -> dic
     if isinstance(req, str):
         req = {"version": "v1", "system": SYSTEM, "user": req, "schema": SCHEMA, "parse": Decision,
                "jev_state": SYSTEM + "\n\n" + req, "jev_instructions": "", "jev_criteria": {"SELL": "", "HOLD": ""}}
-    prompt = (json.dumps(req["jev_state"]) if cfg["provider"] == "openrouter_decisions" and req["version"] != "v1"
+    prompt = (json.dumps(req["jev_state"]) if cfg["provider"] == "openrouter_decisions" and req.get("base_version", req["version"]) != "v1"
               else req["user"])
     row = {"model": label, "model_id": cfg["model"], "prompt": f"[{req['version']}]\n{prompt}"}
     key = KEY_FOR[cfg["provider"]]
@@ -380,7 +433,8 @@ def ask_one(label: str, cfg: dict, req: dict | str, timeout: float = 120) -> dic
         return row | {"error": f"{key} is not set in .env"}
     t0 = time.monotonic()
     try:
-        dec, model_id, raw = PROVIDERS[cfg["provider"]](cfg, req, timeout)
+        with llmlog.context(ref=label):
+            dec, model_id, raw = PROVIDERS[cfg["provider"]](cfg, req, timeout)
 
         def clip(x):
             return None if x is None else min(max(float(x), 0.0), 1.0)
@@ -416,7 +470,8 @@ def decide_alert(settings: Settings, alert_id: int, closes: pd.DataFrame, *, mod
     todo = [m for m in labels if redo or m not in done or done[m]["decision"] is None]
     if not todo:
         return []
-    rows = _ask(settings, build_context(settings, alert, closes), todo)
+    with llmlog.context(purpose="decision", alert_id=alert_id, ticker=alert["ticker"], mode=mode):
+        rows = _ask(settings, build_context(settings, alert, closes), todo)
     save_rows(alert_id, rows, mode)
     return rows
 
@@ -424,9 +479,12 @@ def decide_alert(settings: Settings, alert_id: int, closes: pd.DataFrame, *, mod
 def _ask(settings: Settings, ctx: dict, labels: list[str]) -> list[dict]:
     cfgs = model_configs(settings)
     timeout = float((settings.raw.get("decisions") or {}).get("timeout_seconds", 120))
+    brief = bool((settings.raw.get("decisions") or {}).get("brief", True))   # research brief in every prompt
+    # Each worker runs in a copy of this context, so its logged calls keep the alert and run labels.
     with ThreadPoolExecutor(max_workers=max(len(labels), 1)) as pool:
-        return list(pool.map(lambda m: ask_one(m, cfgs[m], build_request(ctx, cfgs[m].get("prompt", "v1")), timeout),
-                             labels))
+        return list(pool.map(lambda m, lc: lc.run(ask_one, m, cfgs[m], build_request(ctx, cfgs[m].get("prompt", "v1"), brief),
+                                                  timeout),
+                             labels, [llmlog.snapshot() for _ in labels]))
 
 
 def save_rows(alert_id: int, rows: list[dict], mode: str) -> None:
@@ -456,7 +514,8 @@ def for_email(settings: Settings, move, triage_result: dict, closes: pd.DataFram
                  "triage": json.dumps({"llm": t, "sources": triage_result.get("sources", []),
                                        "items": triage_result.get("items", [])})}
         labels = [m for m, c in model_configs(settings).items() if c.get("live", True)]
-        rows = _ask(settings, build_context(settings, alert, closes), labels)
+        with llmlog.context(purpose="decision", ticker=move.ticker, mode="live"):
+            rows = _ask(settings, build_context(settings, alert, closes), labels)
         for r in rows:
             r["display"] = model_configs(settings)[r["model"]].get("display") or DISPLAY.get(r["model"], r["model"])
         return rows

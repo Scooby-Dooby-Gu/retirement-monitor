@@ -11,6 +11,7 @@ Privacy: account owners are sent as "Account A/B", never by name. Position sizes
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import math
@@ -20,7 +21,7 @@ from typing import Literal
 import pandas as pd
 from pydantic import BaseModel, Field, ValidationError
 
-from . import analytics, db, decide, escalate, news, news_prior, sizing, usage
+from . import analytics, db, decide, escalate, llmlog, news, news_prior, papers, playbook, signals, sizing, usage
 from .config import Settings, env
 from .portfolio import combined_holdings
 
@@ -102,11 +103,28 @@ TOOLS = [
          "required": ["ticker"], "additionalProperties": False}},
     {"name": "sizing",
      "description": "How many shares to sell, by standard methods computed in code: cap_to_limit, sector_cap, "
-                    "risk_budget, inverse_volatility, var_limit, tolerance_band (if a target is set), scale_out_25/"
-                    "33/50 and exit. Each shows the shares by account and the holding's weight, share of risk, "
-                    "sector weight and portfolio VaR after the sale. Call it before proposing any SELL or TRIM.",
+                    "risk_budget, inverse_volatility (plus _fast and _downside variants), var_limit, vol_spike, tolerance_band (if a target is set), "
+                    "scale_out_25/33/50 and exit. Each shows the shares by account and the holding's weight, share "
+                    "of risk, sector weight, portfolio VaR and recent volatility after the sale. Call it before proposing any SELL or TRIM.",
      "input_schema": {"type": "object", "properties": {"ticker": {"type": "string"}},
                       "required": ["ticker"], "additionalProperties": False}},
+    {"name": "trend_signals",
+     "description": "Two trend readings from the papers, computed in code: trend strength (price vs its 5-month "
+                    "average in units of its typical monthly move, plus a saturated version) and a turning-point "
+                    "flag (last month's move against the 12-month trend). Readings to weigh, not rules.",
+     "input_schema": {"type": "object", "properties": {
+         "ticker": {"type": "string", "description": "a holding, a sector ETF, SPY or QQQ"}},
+         "required": ["ticker"], "additionalProperties": False}},
+    {"name": "read_paper",
+     "description": "Read the research behind the sizing methods and trend rules. paper_id 'list' lists the "
+                    "library; an id alone returns its citation, key finding and section outline; with a section "
+                    "title it returns up to 12,000 characters of that section (page on with offset). Papers "
+                    "without a local full text return only their citation and finding.",
+     "input_schema": {"type": "object", "properties": {
+         "paper_id": {"type": "string", "description": "'list', or an id from the list or the brief's brackets"},
+         "section": {"type": ["string", "null"], "description": "a section title from the outline, or null"},
+         "offset": {"type": "integer", "description": "characters into the section, from next_offset; 0 to start"}},
+         "required": ["paper_id", "section", "offset"], "additionalProperties": False}},
     {"name": "submit_answer",
      "description": "Your final answer. Call it exactly once, when you are done looking things up.",
      "input_schema": {"type": "object", "properties": {
@@ -155,6 +173,7 @@ portfolio matter more than any one stock's story.
 - Be calibrated: p_lower near 0.5 when the evidence is mixed, far from it only when it is strong. Simple rules \
 are hard to beat after big moves; say so when you have no edge.
 - Use only what the tools and the brief show. The couple decide; you propose. Write plainly, without jargon."""
+SYSTEM += "\n\n" + playbook.for_agent()   # fixed text, cached with the rest of the system prompt
 
 
 # --------------------------------------------------------------------------------------------
@@ -305,6 +324,10 @@ class Toolbox:
         return {"your_hit_rate_20d": _r(hit, 2) if hit is not None else "no scored calls yet",
                 "scored_calls": len(scored), "calls": calls, "lessons": lessons}
 
+    def trend_signals(self, ticker: str) -> dict:
+        t = self._symbol(ticker)
+        return {"ticker": t} | signals.trend_signals(self.closes[t])
+
     def sizing(self, ticker: str) -> dict:
         t = self._holding(ticker)
         if t not in self.sized:
@@ -355,7 +378,7 @@ class Toolbox:
         try:
             fn = {"price_history": self.price_history, "news": self.news, "sec_filings": self.sec_filings,
                   "portfolio_risk": self.portfolio_risk, "past_calls": self.past_calls,
-                  "sizing": self.sizing}[name]
+                  "sizing": self.sizing, "trend_signals": self.trend_signals, "read_paper": papers.read_paper}[name]
             out, err = fn(**args), False
         except Exception as exc:  # noqa: BLE001  (bad ticker, source down): tell the model, keep going
             out, err = {"error": f"{type(exc).__name__}: {exc}"}, True
@@ -404,13 +427,22 @@ def investigate(settings: Settings, brief: str, toolbox: Toolbox, *, run_ref: st
         client = anthropic.Anthropic(api_key=env("ANTHROPIC_API_KEY"), timeout=c["timeout_seconds"])
     messages: list[dict] = [{"role": "user", "content": brief}]
     total, t_start = 0.0, time.monotonic()
+    logged = 0   # tool calls already recorded in a turn's log entry
     for turn in range(1, c["max_turns"] + 1):
         t0 = time.monotonic()
-        resp = client.messages.create(
-            model=c["model"], max_tokens=16000, system=SYSTEM, tools=TOOLS, messages=messages,
-            thinking={"type": "adaptive"}, output_config={"effort": c["effort"]},
-            cache_control={"type": "ephemeral"},  # the growing conversation is re-read from cache each turn
-        )
+        body = dict(model=c["model"], max_tokens=16000, system=SYSTEM, tools=TOOLS, messages=messages,
+                    thinking={"type": "adaptive"}, output_config={"effort": c["effort"]},
+                    cache_control={"type": "ephemeral"})  # the growing conversation is re-read from cache each turn
+        with llmlog.call("anthropic", c["model"], "agent", system=SYSTEM, prompt=messages[-1]["content"],
+                         request=body | {"tools": [t["name"] for t in TOOLS]}, ref=f"{run_ref}:turn{turn}",
+                         alert_id=alert_id, settings={"effort": c["effort"], "max_tokens": 16000,
+                                                      "thinking": "adaptive", "turn": turn,
+                                                      # the lookups answered in this turn's prompt
+                                                      "tool_calls": toolbox.log[logged:] or None}) as lc:
+            logged = len(toolbox.log)
+            resp = client.messages.create(**body)
+            with contextlib.suppress(Exception):  # a test double may not look like an SDK response
+                lc.anthropic(resp)
         total += usage.record(resp.model, resp.usage, "agent", ref=f"{run_ref}:turn{turn}", alert_id=alert_id,
                               seconds=round(time.monotonic() - t0, 1))
         if resp.stop_reason == "refusal":

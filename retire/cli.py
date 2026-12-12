@@ -195,7 +195,7 @@ def cmd_bench(settings, args) -> None:
         for _ in range(args.runs):
             t0 = datetime.now()
             try:
-                result, meta = llm.structured(cfg, triage.SYSTEM, prompt, triage.Triage, check=triage._check(items))
+                result, meta = llm.structured(cfg, triage.SYSTEM, prompt, triage.Triage, check=triage._check(items), purpose="bench")
                 ok += 1
                 tries.append(meta["attempt"])
                 last = result
@@ -437,6 +437,22 @@ def cmd_regime(settings, args) -> None:
     print(json.dumps(regime.run(settings, dry_run=args.dry_run, force_month=args.force), indent=2, default=str))
 
 
+def cmd_papers(settings, args) -> None:
+    """The research library the agent reads with read_paper (retire/papers.yaml, texts in data/papers/)."""
+    from . import papers
+
+    if args.action == "fetch":
+        for r in papers.fetch(args.ids or None, download=not args.no_download):
+            print(f"  {r['id']:34} {r['status']}")
+    elif args.action == "read":
+        if not args.ids:
+            sys.exit("give a paper id, e.g. retire papers read daniel_moskowitz_2016 --section introduction")
+        print(json.dumps(papers.read_paper(args.ids[0], args.section, args.offset), indent=2))
+    else:
+        for r in papers.read_paper("list")["papers"]:
+            print(f"  {'text' if r['full_text'] else '    '}  {r['id']:34} {r['cite'][:90]}")
+
+
 def cmd_learn(settings, args) -> None:
     from . import learn
 
@@ -512,6 +528,65 @@ def cmd_lead(settings, args) -> None:
         print(context.context_text(settings))
 
 
+def cmd_llm_log(settings, args) -> None:
+    """Spend and calls from the model-call log (retire/llmlog.py)."""
+    from . import decide, llmlog
+
+    if args.backfill:
+        dbs = sorted(DATA_DIR.glob("*.db"))
+        n = llmlog.backfill_decisions(dbs, decide.model_configs(settings))
+        print(f"imported {n} past call{'s' if n != 1 else ''} from {', '.join(p.name for p in dbs)}\n")
+    if args.show:
+        r = llmlog.get(args.show)
+        if not r:
+            sys.exit(f"no call {args.show}")
+        for k in ("id", "created_at", "run_id", "command", "db", "purpose", "caller", "mode", "alert_id", "ticker",
+                  "ref", "provider", "model_requested", "model", "settings", "generation_id", "stop_reason",
+                  "http_status", "input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens",
+                  "reasoning_tokens", "cost_usd", "cost_source", "latency_s", "ok", "error"):
+            if r[k] is not None:
+                print(f"{k:18} {r[k]}")
+        for k in ("system_text", "prompt_text", "reasoning_text", "response_text"):
+            if r[k]:
+                print(f"\n----- {k[:-5]} -----\n{r[k]}")
+        print(f"\n(full request and raw response: sqlite3 {llmlog._db_path()} "
+              f"\"SELECT request_json, response_json FROM llm_calls WHERE id = {r['id']}\")")
+        return
+    if args.recent:
+        print(f"{'id':>6} {'when (UTC)':16} {'purpose':9} {'model':28} {'ticker':6} {'in':>7} {'cached':>7} "
+              f"{'out':>6} {'think':>6} {'cost':>8} {'secs':>6}")
+        for r in llmlog.recent(args.recent, run=args.run):
+            cost = "unpriced" if r["cost_source"] == "unpriced" else f"${r['cost_usd'] or 0:.4f}"
+            print(f"{r['id']:6} {r['created_at'][:16].replace('T', ' '):16} {r['purpose'] or '':9} "
+                  f"{(r['model'] or '')[:28]:28} {r['ticker'] or '':6} {r['input_tokens'] or 0:7,} "
+                  f"{r['cached_tokens'] or 0:7,} {r['output_tokens'] or 0:6,} {r['reasoning_tokens'] or 0:6,} "
+                  f"{cost:>8} {r['latency_s'] or 0:6.1f}" + ("" if r["ok"] else f"  ERROR {(r['error'] or '')[:60]}"))
+        return
+    days = None if args.month or args.run or not args.days else args.days
+    window = args.month or (f"run {args.run}" if args.run else (f"last {days} days" if days else "all time"))
+    total = llmlog.summary("provider", days=days, month=args.month, run=args.run)
+    calls, cost = sum(r["calls"] for r in total), sum(r["cost_usd"] for r in total)
+    print(f"Model calls, {window}: {calls:,} calls, ${cost:,.2f}"
+          + (f" ({sum(r['errors'] for r in total)} failed)" if any(r["errors"] for r in total) else ""))
+    for group in args.by:
+        rows = llmlog.summary(group, days=days, month=args.month, run=args.run)
+        if not rows:
+            continue
+        print(f"\n  by {group}")
+        print(f"  {'':40} {'calls':>6} {'fail':>4} {'in':>9} {'cached':>9} {'out':>8} {'thinking':>8} "
+              f"{'cost':>9} {'per call':>8} {'secs':>5}")
+        for r in rows:
+            label = str(r["k"] if r["k"] is not None else "(none)")[:40]
+            per = r["cost_usd"] / r["calls"] if r["calls"] else 0
+            cost = f"${r['cost_usd']:,.2f}" + ("*" if r["unpriced"] else " ")
+            print(f"  {label:40} {r['calls']:6,} {r['errors'] or 0:4} {r['input_tokens']:9,} {r['cached_tokens']:9,} "
+                  f"{r['output_tokens']:8,} {r['reasoning_tokens']:8,} {cost:>9} {'$%.4f' % per:>8} "
+                  f"{r['latency_s'] or 0:5.1f}")
+    if any(r["unpriced"] for r in total):
+        print("\n  * some calls have no price (add the model to llm_pricing in config.yaml); their tokens are counted")
+    print(f"\nLog: {llmlog.LOG_DIR} (SQLite llm_log.db + monthly JSONL). One call in full: retire llm-log --show ID")
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="retire", description="Retirement portfolio monitor")
     p.add_argument("-v", "--verbose", action="store_true")
@@ -555,6 +630,16 @@ def main(argv: list[str] | None = None) -> None:
     us = sub.add_parser("usage", help="Opus API usage and cost")
     us.add_argument("--days", type=int, help="only the last N days")
     us.add_argument("--month", help="YYYY-MM")
+    lg = sub.add_parser("llm-log", help="every model call: spend by model and purpose, recent calls, one call in full")
+    lg.add_argument("--days", type=int, help="only the last N days (default: 30; 0 = all time)", default=30)
+    lg.add_argument("--month", help="YYYY-MM")
+    lg.add_argument("--run", help="one run id (see --by run)")
+    lg.add_argument("--by", choices=["model", "purpose", "provider", "run", "day", "db"], nargs="+",
+                    default=["model", "purpose"], help="how to group the totals")
+    lg.add_argument("--recent", type=int, metavar="N", help="list the last N calls")
+    lg.add_argument("--show", type=int, metavar="ID", help="print one call in full: prompt, reasoning, answer")
+    lg.add_argument("--backfill", action="store_true",
+                    help="import past SELL/HOLD calls saved in data/*.db (prompts and responses) into the log")
     pl = sub.add_parser("plans", help="Opus's proposed plans; approve or reject them (nothing is traded)")
     pl.add_argument("words", nargs="*", metavar="[approve|reject] [N]",
                     help="nothing = pending plans; N = one plan in full; approve N / reject N = record your answer")
@@ -568,6 +653,14 @@ def main(argv: list[str] | None = None) -> None:
     rg = sub.add_parser("regime", help="market regime (monthly) and 50-day buy-back signals; emails")
     rg.add_argument("--dry-run", action="store_true", help="write the emails to out/ instead of sending")
     rg.add_argument("--force", action="store_true", help="send the monthly regime email even if already sent")
+    pp = sub.add_parser("papers", help="the research library Opus can read (list, fetch, read)")
+    pp.add_argument("action", choices=["list", "fetch", "read"], nargs="?", default="list",
+                    help="list = papers and which have full text; fetch = download free copies and extract text "
+                         "(save SSRN PDFs by hand as data/papers/pdf/<id>.pdf first); read = what the agent sees")
+    pp.add_argument("ids", nargs="*", help="paper ids (default: all)")
+    pp.add_argument("--section", help="read: a section title")
+    pp.add_argument("--offset", type=int, default=0, help="read: characters into the section")
+    pp.add_argument("--no-download", action="store_true", help="fetch: only extract PDFs already on disk")
     ln = sub.add_parser("learn", help="score past calls at 5 and 20 days and write Opus's lessons")
     ln.add_argument("--show", action="store_true", help="only print the scoreboard and lessons")
     ln.add_argument("--lessons", type=int, default=10)
@@ -585,12 +678,15 @@ def main(argv: list[str] | None = None) -> None:
     args = p.parse_args(argv)
     _setup_logging(args.verbose)
     settings = load_settings()
-    from . import usage
+    from . import llmlog, usage
     usage.configure(settings.raw)
+    llmlog.configure(settings.raw)
     if args.db:
         db.DB_PATH = Path(args.db).resolve()
+    llmlog.set_run(" ".join(["retire", *(argv if argv is not None else sys.argv[1:])])[len("retire "):],
+                   db_name=Path(db.DB_PATH).name)
     {"status": cmd_status, "check": cmd_check, "recap": cmd_recap, "tick": cmd_tick, "test-email": cmd_test_email,
      "bench": cmd_bench, "install-schedule": cmd_install_schedule, "prices": cmd_prices, "risk": cmd_risk,
-     "decide": cmd_decide, "backtest": cmd_backtest, "evalset": cmd_evalset, "usage": cmd_usage, "plans": cmd_plans,
+     "decide": cmd_decide, "backtest": cmd_backtest, "evalset": cmd_evalset, "usage": cmd_usage, "llm-log": cmd_llm_log, "plans": cmd_plans,
      "escalate": cmd_escalate, "weekly": cmd_weekly, "learn": cmd_learn, "regime": cmd_regime,
-     "lead": cmd_lead, "leadwatch": cmd_lead}[args.cmd](settings, args)
+     "lead": cmd_lead, "leadwatch": cmd_lead, "papers": cmd_papers}[args.cmd](settings, args)

@@ -9,6 +9,8 @@ from typing import Callable, TypeVar
 from openai import APIStatusError, OpenAI
 from pydantic import BaseModel, ValidationError
 
+from . import llmlog
+
 log = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
 
@@ -18,7 +20,8 @@ class LLMError(RuntimeError):
 
 
 def structured(llm_cfg: dict, system: str, user: str, schema: type[T],
-               check: Callable[[T], str | None] | None = None, attempts: int = 2) -> tuple[T, dict]:
+               check: Callable[[T], str | None] | None = None, attempts: int = 2,
+               purpose: str | None = None, ticker: str | None = None) -> tuple[T, dict]:
     """Ask for JSON matching `schema`. `check` returns an error message to retry with, or None if the result is OK.
 
     Tries the primary model `attempts` times, then the fallback model. Returns (result, metadata).
@@ -51,13 +54,24 @@ def structured(llm_cfg: dict, system: str, user: str, schema: type[T],
                 kwargs = {"response_format": response_format} if native else {}
                 if llm_cfg.get("reasoning_effort"):  # Gemma 4 "thinks" by default; "none" is far faster
                     kwargs["reasoning_effort"] = llm_cfg["reasoning_effort"]
-                resp = client.chat.completions.create(
-                    model=model, messages=messages, temperature=llm_cfg.get("temperature", 0.2),
-                    max_tokens=llm_cfg.get("max_tokens", 1200), **kwargs,
-                )
-                content = _extract_json(resp.choices[0].message.content or "")
-                result = schema.model_validate_json(content)
-                problem = check(result) if check else None
+                body = dict(model=model, messages=list(messages), temperature=llm_cfg.get("temperature", 0.2),
+                            max_tokens=llm_cfg.get("max_tokens", 1200), **kwargs)
+                with llmlog.call("local", model, purpose, ticker=ticker, system=system, prompt=messages[-1]["content"],
+                                 request=body | {"base_url": llm_cfg["base_url"], "attempt": attempt},
+                                 settings={"temperature": body["temperature"], "max_tokens": body["max_tokens"],
+                                           "reasoning_effort": kwargs.get("reasoning_effort"),
+                                           "native_json": native}) as lc:
+                    resp = client.chat.completions.create(**body)
+                    lc.openai_chat(resp, local=True)
+                    try:
+                        content = _extract_json(resp.choices[0].message.content or "")
+                        result = schema.model_validate_json(content)
+                        problem = check(result) if check else None
+                    except (ValidationError, json.JSONDecodeError) as exc:
+                        lc.fail(f"invalid JSON: {str(exc)[:500]}")
+                        raise
+                    if problem:
+                        lc.fail(f"check failed: {problem}")
                 if problem is None:
                     meta = {"model": model, "attempt": attempt, "seconds": round(time.monotonic() - t0, 1)}
                     log.info("LLM ok: %s", meta)

@@ -85,7 +85,8 @@ decisions:
     gemini_neon: { provider: gemini,               model: gemini-4-neon, live: false }   # off in emails since 2026-12-11 (two options: momentum + Opus)
     jev:         { provider: openrouter_decisions, model: typesafe/jev-1.14, live: false }
     astra:       { provider: openrouter_chat,      model: openai/gpt-6.3-astra, effort: high, live: false }   # backtest only for now
-    neon_or:     { provider: openrouter_chat,      model: google/gemini-4-neon, effort: high, live: false }   # Gemini 4 Neon via OpenRouter
+    neon_or:     { provider: openrouter_chat,      model: google/gemini-4-neon, effort: low, max_tokens: 4000, live: false }   # Gemini 4 Neon via OpenRouter (effort high cost ~3.5x Astra: long thinking)
+    neon_budget: { provider: openrouter_chat,      model: google/gemini-4-neon, reasoning_max_tokens: 1000, max_tokens: 4000, live: false }   # thinking budget 1,000: Neon ignored it in a 10-alert test on 2026-12-12 (avg 2,400 thinking tokens, 1 answer cut off); use neon_or
     # Prompt v2 (base rates, market backdrop, neutral framing, two probabilities). live: false = only
     # asked when named, e.g. `retire decide --models opus_v2 jev_v2`.
     opus_v2:        { provider: anthropic,            model: claude-opus-5-5, effort: high, prompt: v2, live: false }
@@ -121,7 +122,7 @@ agent:                            # tier 3: Opus with tools (retire/agent.py)
 # How much Opus may propose to sell: it picks one of these methods and the share counts come from code
 # (retire/sizing.py). Remove a method from the list to take it off the menu.
 sizing:
-  methods: [cap_to_limit, sector_cap, risk_budget, inverse_volatility, var_limit, tolerance_band, scale_out, exit]
+  methods: [cap_to_limit, sector_cap, risk_budget, inverse_volatility, inverse_volatility_fast, inverse_volatility_downside, var_limit, vol_spike, tolerance_band, scale_out, exit]
   max_risk_share_pct: 25.0        # risk_budget: one holding may carry at most this share of total portfolio risk
   scale_out_fractions: [0.25, 0.33, 0.5]
   target_weights: {}              # optional, e.g. {TGT: 20}; turns on tolerance_band for those tickers
@@ -149,3 +150,8 @@ learning:                         # score every call at 5 and 20 trading days; O
 # USD per million tokens, from Anthropic's pricing page (checked 2026-12-11). Used for `retire usage`.
 anthropic_pricing:
   claude-opus-5-5: { input: 4.00, output: 20.00, cache_write_5m: 5.00, cache_write_1h: 8.00, cache_read: 0.20 }
+
+# USD per million tokens for non-Anthropic models called directly (e.g. Gemini). OpenRouter calls use the
+# cost OpenRouter reports, so they need nothing here. Unlisted models are logged as "unpriced".
+# llm_pricing:
+#   gemini-4-neon: { input: 0.00, output: 0.00, cache_read: 0.00 }
