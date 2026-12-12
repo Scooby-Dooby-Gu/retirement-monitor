@@ -86,7 +86,7 @@ alerts, no news) and count a repeat SELL of a stock already sold as no trade.
 
 ## Process flow
 
-Who does each step: gray = code only, green = Gemma (local), purple = Claude Opus, yellow = trigger.
+Who does each step: gray = code only, green = Gemma (local), purple = a paid model (the agent runs on any tool-calling model, Gemini 4 Neon by default; one-shot calls and lessons use Claude Opus), yellow = trigger.
 `launchd` runs `retire tick` every 15 minutes; times are Eastern.
 
 ```mermaid
@@ -104,9 +104,9 @@ flowchart LR
     O1 --> EA
     G --> EA
     G --> X{Escalate?<br/>move >= 8%, serious tag,<br/>Gemma unsure, limit crossed}:::code
-    X -- yes --> A[Opus agent<br/>up to 10 tool turns,<br/>research brief in prompt]:::opus
+    X -- yes --> A[Agent, any model<br/>default Gemini 4 Neon<br/>up to 10 tool turns,<br/>research brief in prompt]:::opus
     A --> S[Sizing applied in code<br/>shares from the chosen method]:::code
-    S --> EP[/Email: Opus plan<br/>you approve or reject;<br/>nothing is traded/]:::code
+    S --> EP[/Email: agent's plan<br/>you approve or reject;<br/>nothing is traded/]:::code
 
     T2([Trend<br/>trading days 16:30]):::trig --> R[Market regime and buy-back]:::code --> ER[/Email: regime or buy-back/]:::code
     T3([Learning<br/>weekdays 16:45]):::trig --> L[Score calls at 5 and 20 days;<br/>Opus writes lessons]:::opus --> PC[(Lessons for past_calls)]:::code
@@ -115,41 +115,41 @@ flowchart LR
     T5([Monthly recap<br/>the 1st, 08:00]):::trig --> RC[Facts from code,<br/>narrative by Gemma]:::gemma --> EM[/Email: monthly recap/]:::code
 ```
 
-Tools the Opus agent can call (it chooses which, up to 10 turns):
+Tools the agent can call (it chooses which, up to 10 turns):
 
-| Tool | What it gives Opus |
+| Tool | What it gives the agent |
 |---|---|
 | `price_history` | closes vs sector ETF and S&P 500; 5/20/60/250-day changes; distance from the 52-week high |
 | `news` | recent headlines (Google News, Finnhub) and 8-K/6-K filings |
 | `sec_filings` | SEC 8-K/6-K filings, with what each item means |
 | `portfolio_risk` | weights, volatility, beta, VaR, share of risk, drawdown, sector weights |
-| `past_calls` | earlier calls by Opus and the other models, their 5/20-day outcomes, and lessons |
+| `past_calls` | earlier calls by the agent, Opus and the other models, their 5/20-day outcomes, and lessons |
 | `sizing` | shares to sell per method: cap_to_limit, sector_cap, risk_budget, inverse_volatility (also `_fast`, `_downside`), var_limit, vol_spike, tolerance_band, scale_out_25/33/50, exit |
 | `trend_signals` | trend strength (Lemperiere et al. 2014) and a turning-point flag (Wood et al. 2021): readings, not rules |
 | `read_paper` | the research library behind the brief ([PAPERS.md](PAPERS.md)): citation, key finding and full-text sections (`retire papers`) |
 | `submit_answer` | the final SELL / TRIM / HOLD and plan, naming one sizing method per sell step |
 
-## Three tiers: code, Gemma, Opus
+## Three tiers: code, Gemma, an agent
 
 ```
 tier 1  code, every 15 min   prices, detector, risk numbers, limits
 tier 2  Gemma, each alert    news summary + event tags (earnings miss, guidance cut, downgrade, ...);
         and weekly review    weekly note on what changed in the portfolio's risk
-tier 3  Opus, if escalated   looks things up with tools, proposes SELL / TRIM / HOLD and a plan; you approve
+tier 3  agent, if escalated  looks things up with tools, proposes SELL / TRIM / HOLD and a plan; you approve
 ```
 
 Escalation is decided in code (`config.yaml` `escalation`): a move of 8% or more (2 x the 4% alert
 threshold), a serious news tag, Gemma unsure, or a limit crossed (1-day VaR 4%, one holding 35%, one sector
-45%). Budget guards: $25 a month and 3 Opus reviews a day.
+45%). Budget guards: $25 a month and 3 agent reviews a day.
 
 ```bash
-.venv/bin/python -m retire plans                    # Opus's plans waiting for your answer
+.venv/bin/python -m retire plans                    # the agent's plans waiting for your answer
 .venv/bin/python -m retire plans 3                  # one plan in full
 .venv/bin/python -m retire plans approve 3          # or reject; records your answer, never trades
-.venv/bin/python -m retire escalate --alert 4 --dry-run   # have Opus investigate a logged alert now
+.venv/bin/python -m retire escalate --alert 4 --dry-run   # have the agent investigate a logged alert now
 .venv/bin/python -m retire weekly --dry-run         # the weekly risk review (Fridays 17:00 ET automatically)
 .venv/bin/python -m retire learn --show             # how past calls did at 5 and 20 days, and Opus's lessons
-.venv/bin/python -m retire usage                    # Opus tokens and cost: all time, by purpose, by month
+.venv/bin/python -m retire usage                    # paid model tokens and cost: all time, by purpose, by month
 .venv/bin/python -m retire usage --month 2026-12
 .venv/bin/python -m retire llm-log                  # every model call (all providers): spend by model and purpose, last 30 days
 .venv/bin/python -m retire llm-log --by run --days 7  # which runs (backtests, alert jobs) cost what
@@ -157,14 +157,14 @@ threshold), a serious news tag, Gemma unsure, or a limit crossed (1-day VaR 4%, 
 .venv/bin/python -m retire llm-log --backfill         # import older SELL/HOLD calls saved in data/*.db
 ```
 
-- Opus never picks share counts itself: it chooses a sizing method (risk budget, inverse volatility, a limit,
+- The agent never picks share counts itself: it chooses a sizing method (risk budget, inverse volatility, a limit,
   a volatility spike, scale out by 1/4, 1/3 or 1/2, or exit) and code computes the shares. Methods and limits: `config.yaml` `sizing`.
-- The alert email goes out first, noting when Opus is taking a closer look; its plan follows in a second email.
+- The alert email goes out first, naming the model taking a closer look; its plan follows in a second email.
 - The investigating agent can run on any tool-calling model: `agent.provider: openrouter_chat` and `agent.model`
   (e.g. `openai/gpt-6.3-astra`) in `config.yaml`, or `retire escalate --alert N --dry-run --agent-model MODEL` to try one.
-- Every Opus call is logged with its tokens and cost (prices in `config.yaml` `anthropic_pricing`). The
+- Every paid model call is logged with its tokens and cost (prices in `config.yaml` `anthropic_pricing`). The
   weekly review and the monthly recap include a one-line usage summary.
-- Set `SEC_CONTACT` in `.env` (e.g. `Your Name you@example.com`) so triage and Opus can read SEC filings.
+- Set `SEC_CONTACT` in `.env` (e.g. `Your Name you@example.com`) so triage and the agent can read SEC filings.
 - Details: DESIGN.md section 11.
 
 ## Local model notes
