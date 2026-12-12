@@ -135,7 +135,13 @@ These findings come from the papers named; you can't open them here, so rely on 
 """
 
 
-def for_agent() -> str:
+def for_agent(part: str = "full") -> str:
+    """part="full": trend findings + sizing methods; "sizing": the sizing methods only (no trend findings);
+    "none": nothing. A 20-alert test (2026-12-12) found the trend part made Neon hold more without being more right."""
+    if part == "none":
+        return ""
+    if part == "sizing":
+        return SIZING + "\n" + AGENT_NOTE
     return TRENDS + "\n" + SIZING + "\n" + AGENT_NOTE
 
 

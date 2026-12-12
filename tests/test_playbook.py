@@ -67,3 +67,11 @@ def test_decision_prompts_get_the_trend_brief_and_a_new_version(monkeypatch):
     assert playbook.TRENDS in r1["jev_state"]
     r2 = decide.build_request(_ctx(), "v2", brief=True)
     assert r2["jev_state"]["research_brief"] == playbook.for_decisions()
+
+
+def test_agent_brief_parts():
+    from retire import agent
+    full, sizing, none = (agent.system_prompt({"brief": b}) for b in ("full", "sizing", "none"))
+    assert playbook.TRENDS in full and playbook.SIZING in full
+    assert playbook.TRENDS not in sizing and playbook.SIZING in sizing
+    assert none == agent.SYSTEM_BASE and agent.system_prompt({}) == full

@@ -174,7 +174,14 @@ portfolio matter more than any one stock's story.
 - Be calibrated: p_lower near 0.5 when the evidence is mixed, far from it only when it is strong. Simple rules \
 are hard to beat after big moves; say so when you have no edge.
 - Use only what the tools and the brief show. The couple decide; you propose. Write plainly, without jargon."""
-SYSTEM += "\n\n" + playbook.for_agent()   # fixed text, cached with the rest of the system prompt
+SYSTEM_BASE = SYSTEM
+SYSTEM += "\n\n" + playbook.for_agent()   # the full brief; config agent.brief picks the part per run
+
+
+def system_prompt(c: dict) -> str:
+    """The system prompt with the research brief chosen in config agent.brief (full, sizing or none)."""
+    text = playbook.for_agent(c.get("brief", "full"))
+    return SYSTEM_BASE + ("\n\n" + text if text else "")
 
 
 # --------------------------------------------------------------------------------------------
@@ -461,10 +468,11 @@ class _AnthropicChat:
 
     def turn(self, n: int, ref: str, alert_id, tool_calls) -> tuple[list, float]:
         c, t0 = self.c, time.monotonic()
-        body = dict(model=c["model"], max_tokens=16000, system=SYSTEM, tools=TOOLS, messages=self.messages,
+        system = system_prompt(c)
+        body = dict(model=c["model"], max_tokens=16000, system=system, tools=TOOLS, messages=self.messages,
                     thinking={"type": "adaptive"}, output_config={"effort": c["effort"]},
                     cache_control={"type": "ephemeral"})  # the growing conversation is re-read from cache each turn
-        with llmlog.call("anthropic", c["model"], "agent", system=SYSTEM, prompt=self.messages[-1]["content"],
+        with llmlog.call("anthropic", c["model"], "agent", system=system, prompt=self.messages[-1]["content"],
                          request=body | {"tools": [t["name"] for t in TOOLS]}, ref=ref, alert_id=alert_id,
                          settings={"effort": c["effort"], "max_tokens": 16000, "thinking": "adaptive", "turn": n,
                                    "tool_calls": tool_calls}) as lc:
@@ -503,7 +511,7 @@ class _OpenRouterChat:
                                                         "parameters": t["input_schema"]}} for t in TOOLS]
 
     def start(self, brief: str) -> None:
-        self.messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": brief}]
+        self.messages = [{"role": "system", "content": system_prompt(self.c)}, {"role": "user", "content": brief}]
 
     def turn(self, n: int, ref: str, alert_id, tool_calls) -> tuple[list, float]:
         c, t0 = self.c, time.monotonic()
@@ -511,7 +519,7 @@ class _OpenRouterChat:
         max_tokens = int(c.get("max_tokens", 16000))
         body = {"model": c["model"], "max_tokens": max_tokens, "reasoning": reasoning, "usage": {"include": True},
                 "tools": self.tools, "tool_choice": "auto", "messages": self.messages}
-        with llmlog.call("openrouter_chat", c["model"], "agent", system=SYSTEM, prompt=self.messages[-1].get("content"),
+        with llmlog.call("openrouter_chat", c["model"], "agent", system=self.messages[0]["content"], prompt=self.messages[-1].get("content"),
                          request=body | {"tools": [t["name"] for t in TOOLS]}, ref=ref, alert_id=alert_id,
                          settings={**reasoning, "max_tokens": max_tokens, "turn": n, "tool_calls": tool_calls}) as lc:
             r = self.http.post(OPENROUTER_URL, json=body, timeout=c["timeout_seconds"],
