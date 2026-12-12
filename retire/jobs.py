@@ -5,7 +5,7 @@ import json
 import logging
 from datetime import date, datetime
 
-from . import db, decide, detector, escalate, market, notify, portfolio, recap, triage
+from . import db, decide, detector, escalate, market, news_prior, notify, portfolio, recap, triage
 from .config import Settings
 
 log = logging.getLogger(__name__)
@@ -86,6 +86,10 @@ def _check_one(settings: Settings, ticker: str, closes, positions: dict, snap: d
                                                                   "sources": result.get("sources", []),
                                                                   # every headline, for the decision models
                                                                   "items": result.get("items", [])})
+            try:   # news vs no-news base rate, scored by the learning loop like a model (never blocks the alert)
+                news_prior.record(conn, alert_id, move.raw_pct, {"llm": t})
+            except Exception:  # noqa: BLE001
+                log.exception("news_prior for alert %s failed", alert_id)
         if calls:
             decide.save_rows(alert_id, calls, "live")
         elif decide.enabled(settings):

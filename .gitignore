@@ -10,3 +10,11 @@ out/
 # personal: real holdings and the generated launchd job (contains your home path)
 portfolio.yaml
 launchd/
+
+.playwright-mcp/
+
+# private: the Fed Discord watcher and its data stay on this Mac
+retire/fed/
+retire/templates/fedwatch.html
+tests/test_fed.py
+fed_book.example.yaml

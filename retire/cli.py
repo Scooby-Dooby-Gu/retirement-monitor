@@ -68,6 +68,18 @@ def cmd_tick(settings, args) -> None:
     sched = settings.schedule
     _flush_outbox(settings)
 
+    # Fed's Discord: every fedwatch.every_minutes within fedwatch.hours, any day (config fedwatch).
+    try:  # retire/fed is private and not in the public repo; without it the tick skips the watcher
+        from .fed import watch as fedwatch
+    except ImportError:
+        fedwatch = None
+    fw_slot = fedwatch.due_slot(settings, now) if fedwatch else None
+    if fw_slot:
+        with db.connect() as conn:
+            fw_done = db.run_done(conn, "fedwatch", fw_slot)
+        if not fw_done:
+            _guarded(settings, "fedwatch", [fw_slot], lambda: fedwatch.run(settings))
+
     if now.weekday() < 5:
         due = []
         for hhmm in sched["check_times"]:
@@ -87,6 +99,14 @@ def cmd_tick(settings, args) -> None:
             learn_done = db.run_done(conn, "learn", slot)
         if (settings.raw.get("learning") or {}).get("enabled", True) and not learn_done and now.time() >= learn_at:
             _guarded(settings, "learn", [slot], lambda: jobs.run_learn(settings))
+
+        # Trend signals (retire/regime.py): buy-back emails daily, market regime once a month. After the close.
+        from . import regime
+        rc = regime.cfg(settings)
+        with db.connect() as conn:
+            trend_done = db.run_done(conn, "trend", slot)
+        if rc["enabled"] and not trend_done and now.time() >= time.fromisoformat(rc["time"]):
+            _guarded(settings, "trend", [slot], lambda: regime.run(settings))
 
     # Weekly risk review: on the configured day and time, or the first tick after it in the same week.
     wk = settings.raw.get("weekly_review") or {}
@@ -411,6 +431,12 @@ def cmd_weekly(settings, args) -> None:
     print(json.dumps(jobs.run_weekly(settings, dry_run=args.dry_run), indent=2, default=str))
 
 
+def cmd_regime(settings, args) -> None:
+    from . import regime
+
+    print(json.dumps(regime.run(settings, dry_run=args.dry_run, force_month=args.force), indent=2, default=str))
+
+
 def cmd_learn(settings, args) -> None:
     from . import learn
 
@@ -454,6 +480,36 @@ def cmd_install_schedule(settings, args) -> None:
     subprocess.run(["launchctl", "unload", str(target)], capture_output=True)
     subprocess.run(["launchctl", "load", str(target)], check=True)
     print(f"Loaded {target}; runs every 15 minutes.")
+
+
+def cmd_fed(settings, args) -> None:
+    """Fed's book: watch his Discord, compare your accounts to his weights, track his baskets."""
+    try:
+        from .fed import book, context, perf, watch
+    except ImportError:
+        print("Fed watcher not installed (retire/fed is not in this copy).")
+        return
+
+    if args.action == "login":
+        ok = watch.login(settings)
+        print("Signed in; the watcher can run now." if ok else "Not signed in (timed out). Run it again.")
+    elif args.action == "check":
+        print(json.dumps(watch.run(settings, dry_run=args.dry_run, seed=args.seed), indent=2, default=str))
+    elif args.action == "delta":
+        b = book.load()
+        prices = watch._prices(list(set(b["weights"]) | set(settings.tickers)))
+        rows = book.book_deltas(settings, prices, b)
+        print(f"Fed's book as of {b['as_of']} (data/fed/book.yaml); shares rounded down. Arithmetic, not advice.")
+        for acct in settings.cash:
+            print(f"\n{acct}")
+            for r in sorted((r for r in rows if r["account"] == acct), key=lambda r: (r["delta"] is None, r["ticker"])):
+                d = f"{r['delta']:+d}" if r["delta"] is not None else r["why"]
+                w = "" if r["to"] is None else f"{r['to']:.2f}%"
+                print(f"  {r['ticker']:6} Fed {w:>7}  you {r['shares_now']:>5g} sh  target {r['target'] if r['target'] is not None else '':>5}  {d}")
+    elif args.action == "perf":
+        print(json.dumps(perf.basket_perf(args.basket), indent=2))
+    elif args.action == "context":
+        print(context.context_text(settings))
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -509,9 +565,20 @@ def main(argv: list[str] | None = None) -> None:
     es.add_argument("--dry-run", action="store_true", help="write the plan email to out/ instead of sending")
     wr = sub.add_parser("weekly", help="run the weekly risk review now")
     wr.add_argument("--dry-run", action="store_true")
+    rg = sub.add_parser("regime", help="market regime (monthly) and 50-day buy-back signals; emails")
+    rg.add_argument("--dry-run", action="store_true", help="write the emails to out/ instead of sending")
+    rg.add_argument("--force", action="store_true", help="send the monthly regime email even if already sent")
     ln = sub.add_parser("learn", help="score past calls at 5 and 20 days and write Opus's lessons")
     ln.add_argument("--show", action="store_true", help="only print the scoreboard and lessons")
     ln.add_argument("--lessons", type=int, default=10)
+    for name in ("fed", "fedwatch"):   # fedwatch: the original name, kept so old notes still work
+        fw = sub.add_parser(name, help="Fed's book: Discord watcher, share deltas to his weights, basket performance")
+        fw.add_argument("action", choices=["check", "login", "delta", "perf", "context"], nargs="?", default="check",
+                        help="check = read his Discord now; login = sign in to Discord yourself; delta = your shares "
+                             "vs his weights; perf = basket performance; context = what Opus is told about him")
+        fw.add_argument("--dry-run", action="store_true", help="check: write the email to out/ instead of sending")
+        fw.add_argument("--seed", action="store_true", help="check: record current messages without emailing")
+        fw.add_argument("--basket", default="phase3", help="perf: which basket in data/fed/book.yaml")
     i = sub.add_parser("install-schedule", help="write (and optionally load) the launchd job")
     i.add_argument("--load", action="store_true")
 
@@ -525,4 +592,5 @@ def main(argv: list[str] | None = None) -> None:
     {"status": cmd_status, "check": cmd_check, "recap": cmd_recap, "tick": cmd_tick, "test-email": cmd_test_email,
      "bench": cmd_bench, "install-schedule": cmd_install_schedule, "prices": cmd_prices, "risk": cmd_risk,
      "decide": cmd_decide, "backtest": cmd_backtest, "evalset": cmd_evalset, "usage": cmd_usage, "plans": cmd_plans,
-     "escalate": cmd_escalate, "weekly": cmd_weekly, "learn": cmd_learn}[args.cmd](settings, args)
+     "escalate": cmd_escalate, "weekly": cmd_weekly, "learn": cmd_learn, "regime": cmd_regime,
+     "fed": cmd_fed, "fedwatch": cmd_fed}[args.cmd](settings, args)

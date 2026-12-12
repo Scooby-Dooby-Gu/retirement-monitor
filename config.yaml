@@ -21,6 +21,29 @@ securities:
   ORCL: { name: Oracle,               benchmark: IGV }
   TEAM: { name: Atlassian,            benchmark: IGV }
   TGT:  { name: Target,               benchmark: XRT }
+  # Added 2026-12-11 when Owner B's account mirrored Fed's book
+  ADSK: { name: Autodesk,             benchmark: IGV }
+  CLVT: { name: Clarivate,            benchmark: XLI }
+  CRDO: { name: Credo Technology,     benchmark: SMH }
+  CRWD: { name: CrowdStrike,          benchmark: IGV }
+  DDOG: { name: Datadog,              benchmark: IGV }
+  FICO: { name: Fair Isaac,           benchmark: IGV }
+  GS:   { name: Goldman Sachs,        benchmark: XLF }
+  GWRE: { name: Guidewire,            benchmark: IGV }
+  HWM:  { name: Howmet Aerospace,     benchmark: XLI }
+  INTU: { name: Intuit,               benchmark: IGV }
+  LITE: { name: Lumentum,             benchmark: SMH }
+  LRCX: { name: Lam Research,         benchmark: SMH }
+  MANH: { name: Manhattan Associates, benchmark: IGV }
+  NOW:  { name: ServiceNow,           benchmark: IGV }
+  NVDA: { name: Nvidia,               benchmark: SMH }
+  PANW: { name: Palo Alto Networks,   benchmark: IGV }
+  PLTR: { name: Palantir,             benchmark: IGV }
+  SAP:  { name: SAP,                  benchmark: IGV }
+  SNDK: { name: SanDisk,              benchmark: SMH }
+  STX:  { name: Seagate,              benchmark: SMH }
+  VEEV: { name: Veeva Systems,        benchmark: IGV }
+  WDAY: { name: Workday,              benchmark: IGV }
 
 market_benchmarks: [SPY, QQQ]    # shown in recaps for context
 
@@ -29,7 +52,7 @@ detector:
   min_abs_move_pct: 4.0          # AND the raw move must be at least this big
   beta_lookback_days: 250
   vol_lookback_days: 60
-  realert_extra_pct: 5.0         # alert again same day only if the move grows by this much more
+  realert_extra_pct: 3.0         # alert again same day only if the move grows by this much more (was 5.0)
 
 triage:
   news_lookback_days: 3
@@ -39,7 +62,11 @@ triage:
 
 schedule:
   timezone: America/New_York
-  check_times: ["10:30", "13:00", "16:15"]   # trading days, Eastern
+  # Every 15 minutes while the market is open (launchd ticks every 15 min), plus one after the close.
+  # Was ["10:30", "13:00", "16:15"]; tightened 2026-12-11 so moves are caught within ~15-30 min (data is ~15 min delayed).
+  check_times: ["09:45", "10:00", "10:15", "10:30", "10:45", "11:00", "11:15", "11:30", "11:45", "12:00",
+                "12:15", "12:30", "12:45", "13:00", "13:15", "13:30", "13:45", "14:00", "14:15", "14:30",
+                "14:45", "15:00", "15:15", "15:30", "15:45", "16:15"]   # trading days, Eastern
   recap_day: 1                                # recap for the previous month, sent on/after this day
   recap_time: "08:00"
 
@@ -51,9 +78,14 @@ decisions:
   in_email: true                 # true = ask before the email and show each model's call in it
   timeout_seconds: 90            # per model; the email waits at most this long
   models:
+    # Option 1: traditional momentum signal (no model, free): SELL a drop when the stock is already below
+    # its 50-day average. Option 2: Opus. Both are shown in every alert email.
+    momentum:    { provider: rule,                 model: drop_below_50d }
     opus:        { provider: anthropic,            model: claude-opus-5-5, effort: high }
-    gemini_neon: { provider: gemini,               model: gemini-4-neon }
-    jev:         { provider: openrouter_decisions, model: typesafe/jev-1.14 }
+    gemini_neon: { provider: gemini,               model: gemini-4-neon, live: false }   # off in emails since 2026-12-11 (two options: momentum + Opus)
+    jev:         { provider: openrouter_decisions, model: typesafe/jev-1.14, live: false }
+    astra:       { provider: openrouter_chat,      model: openai/gpt-6.3-astra, effort: high, live: false }   # backtest only for now
+    neon_or:     { provider: openrouter_chat,      model: google/gemini-4-neon, effort: high, live: false }   # Gemini 4 Neon via OpenRouter
     # Prompt v2 (base rates, market backdrop, neutral framing, two probabilities). live: false = only
     # asked when named, e.g. `retire decide --models opus_v2 jev_v2`.
     opus_v2:        { provider: anthropic,            model: claude-opus-5-5, effort: high, prompt: v2, live: false }
@@ -78,7 +110,7 @@ escalation:
   var_jump_pct: 50.0              # flag (no escalation) when VaR rises this much in a week
   # Cost guards for tier 3. A skipped escalation is logged and shown in the email.
   monthly_budget_usd: 25.0
-  max_agent_runs_per_day: 3
+  max_agent_runs_per_day: 6       # was 3; 29 holdings now
 
 agent:                            # tier 3: Opus with tools (retire/agent.py)
   model: claude-opus-5-5
@@ -100,6 +132,15 @@ weekly_review:
   enabled: true
   day: fri
   time: "17:00"                   # Eastern; runs on the first tick after this, any day later that week
+
+# Trend signals from the momentum research (retire/regime.py). Advice emails only, nothing is traded.
+# Monthly: S&P 500 12-month return vs T-bills + 10-month average -> hold 100/75/50% of normal stock exposure.
+# Daily: after the 50-day alert rule says SELL, one email when the stock first closes back above its 50-day average.
+regime:
+  enabled: true
+  time: "16:30"                   # Eastern, trading days; the monthly email goes on the first run after a month ends
+  floor: 0.5                      # never below half (the alert rule covers company news)
+  buyback_days: 180               # stop watching a SELL after this many days
 
 learning:                         # score every call at 5 and 20 trading days; Opus writes short lessons
   enabled: true

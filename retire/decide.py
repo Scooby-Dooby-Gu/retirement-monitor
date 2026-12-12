@@ -29,11 +29,15 @@ from pydantic import BaseModel, Field
 
 from . import analytics, db
 from .config import Settings, env
+from .momentum import momentum_call  # the free rule shown next to Opus (provider "rule")
 from .portfolio import combined_holdings
 
 log = logging.getLogger(__name__)
 
 DEFAULT_MODELS = {
+    # Traditional momentum signal, no model: SELL when the alert is a drop AND the price is below its
+    # 50-day average (trend already down). Free, instant, shown next to Opus in every alert email.
+    "momentum": {"provider": "rule", "model": "drop_below_50d"},
     "opus": {"provider": "anthropic", "model": "claude-opus-5-5", "effort": "high"},
     "gemini_neon": {"provider": "gemini", "model": "gemini-4-neon"},
     "jev": {"provider": "openrouter_decisions", "model": "typesafe/jev-1.14"},
@@ -42,7 +46,7 @@ DEFAULT_MODELS = {
     "gemini_neon_v2": {"provider": "gemini", "model": "gemini-4-neon", "prompt": "v2", "live": False},
     "jev_v2": {"provider": "openrouter_decisions", "model": "typesafe/jev-1.14", "prompt": "v2", "live": False},
 }
-KEY_FOR = {"anthropic": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY", "openrouter_decisions": "OPENROUTER_API_KEY"}
+KEY_FOR = {"anthropic": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY", "openrouter_decisions": "OPENROUTER_API_KEY", "openrouter_chat": "OPENROUTER_API_KEY"}
 HORIZON_DAYS = 20
 
 
@@ -142,6 +146,8 @@ def build_context(settings: Settings, alert, closes: pd.DataFrame) -> dict:
     prev = closes.sort_index().loc[:pd.Timestamp(d) - pd.Timedelta(days=1)].ffill().iloc[-1]
     total = sum(x["qty"] * (price if k == t else float(prev[k])) for k, x in combined_holdings(settings).items())
     total += sum(settings.cash.values())
+    hist = closes.sort_index().loc[:pd.Timestamp(d) - pd.Timedelta(days=1), t].dropna()
+    ma50 = float(hist.tail(50).mean()) if len(hist) >= 50 else float("nan")
     tri = json.loads(alert["triage"]) if alert["triage"] else {}
     llm = (tri or {}).get("llm") or {}
     created = pd.Timestamp(alert["created_at"]).tz_convert(settings.tz)
@@ -150,15 +156,22 @@ def build_context(settings: Settings, alert, closes: pd.DataFrame) -> dict:
         "time_et": created.strftime("%H:%M"), "sector_etf": bench,
         "raw_pct": alert["raw_pct"], "abnormal_pct": alert["abnormal_pct"], "z": alert["z"],
         "price": price, "qty": h["qty"], "value": value, "cost_basis": h["cost_basis"],
-        "unrealized_pct": (value / h["cost_basis"] - 1) * 100 if h["cost_basis"] else float("nan"),
+        # Historical test cases (evalset) leave this out: today's cost basis says nothing about a past date.
+        "unrealized_pct": ((value / h["cost_basis"] - 1) * 100 if h["cost_basis"] and not tri.get("historical")
+                           else float("nan")),
         "weight_pct": value / total * 100 if total else float("nan"),
-        "stats": stats,
+        "stats": stats, "ma50": ma50,
         "news_headline": llm.get("headline"), "news_summary": llm.get("summary"),
         "catalyst": llm.get("catalyst_type"), "news_confidence": llm.get("confidence"),
         "sources": [s.get("title") for s in ((tri or {}).get("items") or (tri or {}).get("sources") or [])][:12],
         "market": analytics.market_backdrop(closes, bench, d),
         "base_rates": analytics.base_rates(closes, settings, t, d, 1 if alert["raw_pct"] > 0 else -1, HORIZON_DAYS),
     }
+
+
+def _cost(c: dict) -> str:
+    u = c["unrealized_pct"]
+    return "" if u is None or (isinstance(u, float) and math.isnan(u)) else f", {u:+.1f}% versus cost"
 
 
 def render_prompt(c: dict) -> str:
@@ -187,7 +200,7 @@ Risk (1 year of daily data): annualised volatility {s['vol_ann_pct']:.0f}%, beta
 expected shortfall {s['cvar95_1d_pct']:.1f}%.
 
 Position (both accounts): {c['qty']:.0f} shares worth about ${c['value']:,.0f}, \
-{c['weight_pct']:.1f}% of the portfolio, {_f(c['unrealized_pct'], suffix='%')} versus cost.
+{c['weight_pct']:.1f}% of the portfolio{_cost(c)}.
 
 Decide: SELL the whole position now, or HOLD it."""
 
@@ -225,14 +238,14 @@ def render_prompt_v2(c: dict) -> str:
 
 def build_request(c: dict, version: str) -> dict:
     if version == "v1":
-        return {"version": "v1", "system": SYSTEM, "user": render_prompt(c), "schema": SCHEMA, "parse": Decision,
+        return {"ctx": c, "version": "v1", "system": SYSTEM, "user": render_prompt(c), "schema": SCHEMA, "parse": Decision,
                 "jev_state": SYSTEM + "\n\n" + render_prompt(c),
                 "jev_instructions": f"Should the couple sell the whole position now, or hold it, judged over the "
                                     f"next {HORIZON_DAYS} trading days? Buying more is not allowed.",
                 "jev_criteria": {
                     "SELL": "The stock is likely to be lower in a month; exiting now reduces risk.",
                     "HOLD": "The stock is likely to be flat or higher in a month; selling now would lock in a worse price."}}
-    return {"version": "v2", "system": SYSTEM_V2, "user": render_prompt_v2(c), "schema": SCHEMA_V2, "parse": DecisionV2,
+    return {"ctx": c, "version": "v2", "system": SYSTEM_V2, "user": render_prompt_v2(c), "schema": SCHEMA_V2, "parse": DecisionV2,
             "jev_state": facts_v2(c),
             "jev_instructions": f"Twenty trading days after this alert, where will the stock close compared with "
                                 f"price_now? Use base_rates as the starting point, then the market backdrop and news.",
@@ -323,7 +336,25 @@ def _call_openrouter_decisions(cfg: dict, req: dict, timeout: float):
              "reasoning": reasoning}, data.get("model", cfg["model"]), json.dumps(data))
 
 
-PROVIDERS = {"anthropic": _call_anthropic, "gemini": _call_gemini, "openrouter_decisions": _call_openrouter_decisions}
+def _call_openrouter_chat(cfg: dict, req: dict, timeout: float):
+    """Any chat model on OpenRouter (e.g. openai/gpt-6.3-astra), same prompt and JSON schema as Opus."""
+    r = httpx.post("https://openrouter.ai/api/v1/chat/completions", timeout=timeout,
+                   headers={"Authorization": f"Bearer {env('OPENROUTER_API_KEY')}"},
+                   json={"model": cfg["model"], "max_tokens": 16000,
+                         "reasoning": {"effort": cfg.get("effort", "high")},
+                         "usage": {"include": True},
+                         "response_format": {"type": "json_schema",
+                                             "json_schema": {"name": "decision", "strict": True, "schema": req["schema"]}},
+                         "messages": [{"role": "system", "content": req["system"]},
+                                      {"role": "user", "content": req["user"]}]})
+    r.raise_for_status()
+    data = r.json()
+    text = data["choices"][0]["message"]["content"] or ""
+    return _norm(req["parse"].model_validate_json(text)), data.get("model", cfg["model"]), json.dumps(data)
+
+
+PROVIDERS = {"anthropic": _call_anthropic, "gemini": _call_gemini, "openrouter_decisions": _call_openrouter_decisions,
+             "openrouter_chat": _call_openrouter_chat}
 
 
 def model_configs(settings: Settings) -> dict[str, dict]:
@@ -332,6 +363,12 @@ def model_configs(settings: Settings) -> dict[str, dict]:
 
 def ask_one(label: str, cfg: dict, req: dict | str, timeout: float = 120) -> dict:
     """Call one model. Never raises; returns a row for the decisions table."""
+    if cfg["provider"] == "rule":
+        try:
+            return {"model": label, "model_id": f"rule:{cfg['model']}", "prompt": "", "seconds": 0.0,
+                    **momentum_call(req["ctx"])}
+        except Exception as exc:  # noqa: BLE001
+            return {"model": label, "model_id": f"rule:{cfg['model']}", "error": f"{type(exc).__name__}: {exc}"}
     if isinstance(req, str):
         req = {"version": "v1", "system": SYSTEM, "user": req, "schema": SCHEMA, "parse": Decision,
                "jev_state": SYSTEM + "\n\n" + req, "jev_instructions": "", "jev_criteria": {"SELL": "", "HOLD": ""}}
@@ -403,7 +440,7 @@ def save_rows(alert_id: int, rows: list[dict], mode: str) -> None:
         log.exception("usage sync failed")
 
 
-DISPLAY = {"opus": "Claude Opus 5.5", "gemini_neon": "Gemini 4 Neon", "jev": "Jev (via OpenRouter)"}
+DISPLAY = {"neon_or": "Gemini 4 Neon (via OpenRouter)", "astra": "GPT-6.3 Astra (via OpenRouter)", "momentum": "Momentum rule (drop + below 50-day average)", "opus": "Claude Opus 5.5", "gemini_neon": "Gemini 4 Neon", "jev": "Jev (via OpenRouter)"}
 
 
 def for_email(settings: Settings, move, triage_result: dict, closes: pd.DataFrame) -> list[dict]:

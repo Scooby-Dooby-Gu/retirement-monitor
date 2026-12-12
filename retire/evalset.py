@@ -51,13 +51,14 @@ def build(settings: Settings, out: Path, start: str = "2025-03-01", horizon: int
 
     with db.connect() as conn:
         db.save_prices(conn, [(s, dt, c) for s, dt, c in rows])
-        # Closes only: every test case "fires" at 10:00 ET, so the backtest sells at that day's close.
+        # Closes only: every test case "fires" at 3:45 PM ET (close-to-close move), so the backtest sells at
+        # that day's close. Marked historical: no news, and no cost-basis figure in the prompt.
         db.save_ohlc(conn, [(s, dt, c, c, c, c, c, None) for s, dt, c in rows])
         for day, t, r in events:
             aid = db.save_alert(conn, day.strftime("%Y-%m-%d"), t, round(r["raw_pct"], 2),
-                                round(r["abnormal_pct"], 2), round(r["z"], 2), True, None)
-            conn.execute("UPDATE alerts SET created_at = ? WHERE id = ?",
-                         (f"{day:%Y-%m-%d}T15:00:00+00:00", aid))
+                                round(r["abnormal_pct"], 2), round(r["z"], 2), True, {"historical": True})
+            at = pd.Timestamp(f"{day:%Y-%m-%d} 15:45", tz=settings.tz).tz_convert("UTC")
+            conn.execute("UPDATE alerts SET created_at = ? WHERE id = ?", (at.isoformat(), aid))
     db.DB_PATH = DB_PATH
     up = sum(1 for e in events if e[2]["raw_pct"] > 0)
     return {"path": str(out), "cases": len(events), "up": up, "down": len(events) - up,

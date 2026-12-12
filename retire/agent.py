@@ -20,7 +20,7 @@ from typing import Literal
 import pandas as pd
 from pydantic import BaseModel, Field, ValidationError
 
-from . import analytics, db, decide, escalate, news, sizing, usage
+from . import analytics, db, decide, escalate, news, news_prior, sizing, usage
 from .config import Settings, env
 from .portfolio import combined_holdings
 
@@ -337,10 +337,14 @@ class Toolbox:
 # Briefs
 # --------------------------------------------------------------------------------------------
 
-def alert_brief(c: dict, reasons: list[str]) -> str:
-    """The escalated alert, built from decide.build_context (same facts the one-shot models see)."""
+def alert_brief(c: dict, reasons: list[str], prior_line: str | None = None) -> str:
+    """The escalated alert, built from decide.build_context (same facts the one-shot models see).
+
+    `prior_line` is the news vs no-news base rate from news_prior.brief_line (a weak prior computed in code).
+    """
     return ("ESCALATED ALERT\nWhy it was escalated: " + "; ".join(reasons) + "\n\n" + decide.render_prompt(c)
             .replace("Decide: SELL the whole position now, or HOLD it.", "")
+            + (f"\n{prior_line}\n" if prior_line else "")
             + "\nLook into it, then call submit_answer: SELL, TRIM or HOLD, with a plan.")
 
 
@@ -436,7 +440,9 @@ def review_alert(settings: Settings, alert, closes: pd.DataFrame, reasons: list[
     box = Toolbox(settings, closes, cutoff=alert["date"] if mode != "live" else None, alert_items=items,
                   prices={alert["ticker"]: ctx["price"]})
     run_ref = f"agent:{alert['id']}-{int(time.time())}"
-    out = investigate(settings, alert_brief(ctx, reasons), box, run_ref=run_ref, alert_id=alert["id"], client=client)
+    prior = news_prior.prior(alert["raw_pct"], news_prior._triage_llm(alert["triage"]))
+    brief = alert_brief(ctx, reasons, news_prior.brief_line(prior))
+    out = investigate(settings, brief, box, run_ref=run_ref, alert_id=alert["id"], client=client)
     a: Answer = out["answer"]
     plan = a.model_dump() | {"reasons": reasons, "accounts": {v: k for k, v in box.alias.items()},
                              "cost_usd": out["cost_usd"], "turns": out["turns"], "seconds": out["seconds"],
@@ -446,8 +452,10 @@ def review_alert(settings: Settings, alert, closes: pd.DataFrame, reasons: list[
         if alert["id"] is not None:
             db.save_decision(conn, {"alert_id": alert["id"], "model": "opus_agent", "model_id": cfg(settings)["model"],
                                     "decision": "SELL" if a.p_lower >= 0.5 else "HOLD", "p_sell": a.p_lower,
-                                    "reasoning": a.reasoning, "mode": mode, "prompt": "[agent]\n" + alert_brief(ctx, reasons),
+                                    "reasoning": a.reasoning, "mode": mode, "prompt": "[agent]\n" + brief,
                                     "raw": json.dumps(plan), "seconds": out["seconds"]})
+            if "news_prior" not in db.decisions_for(conn, alert["id"]):
+                news_prior.record(conn, alert["id"], alert["raw_pct"], alert["triage"], mode=mode)
     return out | {"plan_id": plan_id, "plan": plan}
 
 

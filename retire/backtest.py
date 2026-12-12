@@ -6,7 +6,8 @@ next trading day's open. Prices are actual traded prices from the `ohlc` table.
 For each decision and horizon h (trading days after the alert day), with forward return
 r = close(h) / execution price - 1:
   - correct      SELL and r < 0, or HOLD and r >= 0
-  - value added  versus simply holding: SELL avoids -r x position value; HOLD adds 0
+  - value added  versus simply holding: SELL avoids -r x position value; HOLD adds 0. A SELL on a stock the
+                 same model already sold within the last PRIMARY trading days adds 0 (nothing left to sell).
   - Brier score  (p_sell - [r < 0])^2, lower is better; rewards calibrated probabilities
 The same is scored against the S&P 500 (relative): SELL is right if the stock then lags SPY, and value added
 assumes the sale proceeds went into SPY. The relative Brier score uses p_lag_market where the model gave one.
@@ -50,6 +51,7 @@ def evaluate(settings: Settings, horizons: list[int] = HORIZONS) -> list[dict]:
     spy = bars.get("SPY")
     holdings = combined_holdings(settings)
     rows = []
+    sold_until: dict[tuple[str, str], pd.Timestamp] = {}   # (model, ticker) -> end of the last sale's window
     for a in alerts:
         b = bars.get(a["ticker"])
         if b is None:
@@ -70,6 +72,13 @@ def evaluate(settings: Settings, horizons: list[int] = HORIZONS) -> list[dict]:
         spy_ex = None
         if spy is not None and ex_date in spy.index:
             spy_ex = float(spy.loc[ex_date, "close" if ex_how == "close" else "open"])
+        d_ts = pd.Timestamp(a["date"])
+        repeat = {}
+        for model, dec, *_ in calls:
+            key = (model, a["ticker"])
+            repeat[model] = dec == "SELL" and key in sold_until and d_ts <= sold_until[key]
+            if dec == "SELL" and not repeat[model]:
+                sold_until[key] = after.index[PRIMARY - 1] if len(after) >= PRIMARY else pd.Timestamp.max
         for h in horizons + ["latest"]:
             if h == "latest":
                 if after.empty:
@@ -88,18 +97,19 @@ def evaluate(settings: Settings, horizons: list[int] = HORIZONS) -> list[dict]:
                        "model": model, "mode": mode, "decision": dec, "p_sell": p, "horizon": h,
                        "exec": ex_how, "exec_date": ex_date.strftime("%Y-%m-%d"), "exec_price": round(ex_price, 2),
                        "complete": done, "end_date": end_date.strftime("%Y-%m-%d") if done else None,
-                       "fwd_return_pct": round(r * 100, 2) if done else None}
+                       "fwd_return_pct": round(r * 100, 2) if done else None, "repeat_sell": repeat[model]}
+                pos = 0.0 if repeat[model] else position
                 if done:
                     fell = r < 0
                     row |= {"correct": (dec == "SELL") == fell,
-                            "value_added_usd": round(-r * position if dec == "SELL" else 0.0, 2),
+                            "value_added_usd": round(-r * pos if dec == "SELL" else 0.0, 2),
                             "brier": round((p - float(fell)) ** 2, 4)}
                 if done and r_spy is not None:
                     lagged = r - r_spy < 0
                     row |= {"spy_return_pct": round(r_spy * 100, 2), "rel_return_pct": round((r - r_spy) * 100, 2),
                             "correct_rel": (dec == "SELL") == lagged,
                             # Selling into the S&P 500 instead: gain = market return minus stock return.
-                            "value_added_rel_usd": round(-(r - r_spy) * position if dec == "SELL" else 0.0, 2),
+                            "value_added_rel_usd": round(-(r - r_spy) * pos if dec == "SELL" else 0.0, 2),
                             "brier_rel": round(((p_lag if p_lag is not None else p) - float(lagged)) ** 2, 4)}
                 rows.append(row)
     return rows
@@ -122,7 +132,7 @@ def summarize(rows: list[dict], horizon, common_only: bool = True, relative: boo
         rs = [r for r in rows if r["model"] == m]
         out.append({
             "model": m, "n": len(rs),
-            "sells": sum(r["decision"] == "SELL" for r in rs),
+            "sells": sum(r["decision"] == "SELL" and not r.get("repeat_sell") for r in rs),
             "hit_rate_pct": 100 * sum(r["correct"] for r in rs) / len(rs),
             "value_added_usd": sum(r["value_added_usd"] for r in rs),
             "brier": sum(r["brier"] for r in rs) / len(rs),

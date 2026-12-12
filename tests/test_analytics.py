@@ -69,6 +69,23 @@ def test_backtest_scores_sell_and_hold(tmpdb):
     assert backtest.summarize(rows, 20)[0]["model"] in ("m_sell", "always SELL")
 
 
+def test_backtest_repeat_sell_counts_once(tmpdb):
+    s = _settings()
+    days = pd.bdate_range("2026-11-02", periods=30)
+    closes = [100.0, 95.0] + [90.0] * 28
+    with db.connect() as conn:
+        db.save_ohlc(conn, [("AAA", d.strftime("%Y-%m-%d"), c, c, c, c, c, 1) for d, c in zip(days, closes)])
+        for day in ("2026-11-02", "2026-11-03"):   # two alerts a day apart, both SELL
+            aid = db.save_alert(conn, day, "AAA", -6.0, -5.0, -3.0, True, None)
+            conn.execute("UPDATE alerts SET created_at = ? WHERE id = ?", (f"{day}T15:30:00+00:00", aid))
+            db.save_decision(conn, {"alert_id": aid, "model": "m", "decision": "SELL", "p_sell": 0.8, "mode": "backfill"})
+    rows = backtest.evaluate(s)
+    m = [r for r in rows if r["model"] == "m" and r["horizon"] == 20]
+    assert [r["repeat_sell"] for r in m] == [False, True]
+    assert m[1]["value_added_usd"] == 0
+    assert {r["model"]: r for r in backtest.summarize(rows, 20)}["m"]["sells"] == 1
+
+
 def test_missing_key_is_logged_not_raised(monkeypatch):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     row = decide.ask_one("gemini_neon", decide.DEFAULT_MODELS["gemini_neon"], "prompt")
@@ -139,13 +156,15 @@ def test_alert_email_shows_model_calls(monkeypatch):
     c = _closes()
     move = Move("AAA", "SPY", c.index[-1].strftime("%Y-%m-%d"), float(c["AAA"].iloc[-1]), -9.0, -0.5, 2.0, -8.0, -4.0, True)
     calls = decide.for_email(s, move, {"llm": None, "sources": []}, c)
-    assert {r["model"] for r in calls} == {"opus", "gemini_neon", "jev"}
+    assert {r["model"] for r in calls} == {"momentum", "opus", "gemini_neon", "jev"}
+    mom = next(r for r in calls if r["model"] == "momentum")
+    assert mom["decision"] in ("SELL", "HOLD") and "50-day average" in mom["reasoning"]
     html = notify.render("alert.html", move=move, name="Aaa", t=None, sources=[], calls=calls,
                          position={"day_change": -100.0, "value": 1000.0, "weight": 5.0},
                          snap={"total_value": 20000.0, "day_change": -300.0})
-    assert "What the AI models suggest" in html and "Claude Opus 5.5" in html and "62% chance" in html
+    assert "Two calls: a momentum rule and Claude Opus" in html and "Momentum rule" in html and "Claude Opus 5.5" in html and "62% chance" in html
     assert "Guidance cut points" in html and "no answer this time" in html and "gives a call and odds" in html
     no_calls = notify.render("alert.html", move=move, name="Aaa", t=None, sources=[], calls=[],
                              position={"day_change": -100.0, "value": 1000.0, "weight": 5.0},
                              snap={"total_value": 20000.0, "day_change": -300.0})
-    assert "What the AI models suggest" not in no_calls
+    assert "Two calls" not in no_calls
