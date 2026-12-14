@@ -15,7 +15,8 @@ class Narrative(BaseModel):
     watch_items: list[str] = Field(description="0-3 short bullet points worth keeping an eye on")
 
 
-SYSTEM = """You write a short monthly letter to a couple about their retirement portfolio. They are smart \
+SYSTEM = """You write a short monthly letter to a couple about their retirement portfolio, a long-term growth portfolio of \
+stocks held in IRAs. They are about 30 years from retirement. They are smart \
 but not finance professionals, and they do not want to log in to their broker.
 
 Write 2-3 short paragraphs (under 250 words total):

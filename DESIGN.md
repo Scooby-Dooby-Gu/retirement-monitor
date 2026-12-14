@@ -110,7 +110,7 @@ The validators came from real failures. During model selection, `gemma4:e4b` fai
 **System prompt** (verbatim from `triage.py`):
 
 ```text
-You are a careful financial news analyst helping a retired couple understand why one of their stocks moved sharply today. You are given the move (already computed) and a numbered list of recent headlines and SEC filings.
+You are a careful financial news analyst helping a couple understand why one of their stocks moved sharply today. You are given the move (already computed) and a numbered list of recent headlines and SEC filings.
 
 Decide what most likely caused the move:
 - company_specific = true when the news is about this company (earnings, guidance, deal, lawsuit, product, executive change, analyst up/downgrade, stock offering).

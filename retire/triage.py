@@ -39,7 +39,7 @@ class Triage(BaseModel):
     explains_move: bool = Field(default=True, description="True if the news plausibly explains a move this size")
 
 
-SYSTEM = """You are a careful financial news analyst helping a retired couple understand why one of their \
+SYSTEM = """You are a careful financial news analyst helping a couple understand why one of their \
 stocks moved sharply today. You are given the move (already computed) and a numbered list of recent \
 headlines and SEC filings.
 

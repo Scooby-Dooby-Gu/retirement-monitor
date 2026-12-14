@@ -68,7 +68,9 @@ SCHEMA = {
     "additionalProperties": False,
 }
 
-SYSTEM = f"""You are a risk manager for a retired couple's stock portfolio held in retirement accounts. \
+SYSTEM = f"""You are a risk manager for a couple's long-term growth portfolio of stocks, held in IRAs. They are \
+about 30 years from retirement, so selling costs no tax and a temporary dip they sit through costs them \
+little, while selling ahead of a rebound costs them return. \
 One of their holdings just made an unusually large move that is not explained by its sector. \
 Decide whether to reduce risk by SELLING the entire position at the current price, or to HOLD it. \
 Buying more is not an option.
@@ -107,9 +109,10 @@ SCHEMA_V2 = {
     "additionalProperties": False,
 }
 
-SYSTEM_V2 = f"""You estimate short-term risk for a retired couple's stock portfolio, held in retirement \
-accounts. One holding just made an unusually large move compared with its sector. The couple will either \
-SELL the whole position at the current price or HOLD it. Buying more is not an option.
+SYSTEM_V2 = f"""You estimate short-term risk for a couple's long-term growth portfolio of stocks, held in IRAs \
+(about 30 years from retirement; selling costs no tax). One holding just made an unusually large move compared \
+with its sector. The couple will either SELL the whole position at the current price or HOLD it. Buying more \
+is not an option.
 
 Give two probabilities for the next {HORIZON_DAYS} trading days:
 - p_lower: the stock closes below the current price. This is the risk-off question and decides the call: \

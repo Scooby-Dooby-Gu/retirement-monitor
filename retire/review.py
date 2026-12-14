@@ -23,7 +23,8 @@ class WeeklyNote(BaseModel):
     flags: list[str] = Field(description="0 to 3 short things worth watching")
 
 
-SYSTEM = """You write a short weekly risk note for a retired couple about their stock portfolio. They are smart \
+SYSTEM = """You write a short weekly risk note for a couple about their long-term growth portfolio of stocks, held in IRAs. \
+They are about 30 years from retirement. They are smart \
 but not finance professionals. The numbers were computed for you; explain what changed this week and what \
 stands out (concentration, a holding whose risk grew, a sector that dominates).
 

@@ -24,7 +24,7 @@ log = logging.getLogger(__name__)
 HORIZONS = (5, 20)
 LESSON_MODELS = ("opus", "opus_agent")
 
-LESSON_SYSTEM = """You review your own past calls on a retired couple's stock alerts. You made a SELL or HOLD \
+LESSON_SYSTEM = """You review your own past calls on a couple's stock alerts. You made a SELL or HOLD \
 call after a big one-day move; now you can see what happened. Write one or two plain sentences: a lesson you \
 want to remember for similar situations next time. If the call was right for the right reasons, say what to \
 keep doing. One case proves little, so phrase it as a habit or a caution, not a rule, and don't mention the \
