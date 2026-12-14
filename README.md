@@ -22,7 +22,7 @@ emails still go out with the numbers and raw headlines.
 | File | Purpose |
 |---|---|
 | `portfolio.yaml` | holdings per account: **update after trades** |
-| `config.yaml` | model, sector benchmarks, thresholds, schedule |
+| `config.yaml` | model, sector benchmarks, thresholds, schedule; `owners` (years to retirement, account type, goal) sets how every model prompt describes the owners |
 | `.env` | email + optional API keys (copy from `.env.example`) |
 | `data/retire.db` | price cache, alert log, run log |
 | `data/monitor.log` | logs |

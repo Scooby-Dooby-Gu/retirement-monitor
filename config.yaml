@@ -45,6 +45,12 @@ securities:
   VEEV: { name: Veeva Systems,        benchmark: IGV }
   WDAY: { name: Workday,              benchmark: IGV }
 
+owners:                           # who the portfolio is for; every model prompt describes them from this
+  years_to_retirement: 30         # 0 = retired (prompts then favour avoiding large losses)
+  accounts: IRA                   # IRA, Roth IRA, 401k (no tax on selling) or taxable
+  goal: growth                    # growth, balanced or income
+  new_money_here: false           # true if new savings still go into these accounts
+
 market_benchmarks: [SPY, QQQ]    # shown in recaps for context
 
 detector:
