@@ -90,7 +90,7 @@ decisions:
     # its 50-day average. Option 2: Opus. Both are shown in every alert email.
     momentum:    { provider: rule,                 model: drop_below_50d }
     opus:        { provider: anthropic,            model: claude-opus-5-5, effort: high }
-    gemini_neon: { provider: gemini,               model: gemini-4-neon, live: false }   # off in emails since 2026-12-11 (two options: momentum + Opus)
+    gemini_neon: { provider: gemini,               model: gemini-4-neon, effort: low, max_tokens: 4000, live: false }   # off in emails since 2026-12-11 (two options: momentum + Opus)
     jev:         { provider: openrouter_decisions, model: typesafe/jev-1.14, live: false }
     astra:       { provider: openrouter_chat,      model: openai/gpt-6.3-astra, effort: high, live: false }   # backtest only for now
     neon_or:     { provider: openrouter_chat,      model: google/gemini-4-neon, effort: low, max_tokens: 4000, live: false }   # Gemini 4 Neon via OpenRouter (effort high cost ~3.5x Astra: long thinking)
@@ -122,11 +122,16 @@ escalation:
   max_agent_runs_per_day: 6       # was 3; 29 holdings now
 
 agent:                            # tier 3: a model with tools (retire/agent.py)
-  provider: openrouter_chat       # anthropic, or openrouter_chat for any tool-calling model on OpenRouter
-  model: google/gemini-4-neon     # 2026-12-12: same calls as Opus and Astra on 6 alerts at about half the cost.
-                                  # Back to Opus: provider anthropic, model claude-opus-5-5, effort high
+  provider: gemini                # gemini (Google's API directly), anthropic, or openrouter_chat (any tool-calling model)
+  model: gemini-4-neon            # 2026-12-12: same calls as Opus and Astra on 6 alerts at about half the cost.
+                                  # 2026-12-16: called on Google's API directly (was OpenRouter: provider openrouter_chat,
+                                  # model google/gemini-4-neon). Back to Opus: provider anthropic, model claude-opus-5-5, effort high
   effort: low
   max_tokens: 4000
+  cache: implicit                 # gemini only. implicit: Google re-reads the shared start of each turn (system, brief,
+                                  # tools) at the cache price. explicit: also try a cachedContents entry for it; Google
+                                  # doesn't offer that for Neon (2026-12-16), so it falls back to implicit
+  cache_ttl_seconds: 600          # explicit cache lifetime
   brief: sizing                   # research brief: full, sizing (sizing methods only, no trend findings) or none
   max_turns: 10                   # API round trips per investigation
   timeout_seconds: 300
@@ -165,5 +170,6 @@ anthropic_pricing:
 
 # USD per million tokens for non-Anthropic models called directly (e.g. Gemini). OpenRouter calls use the
 # cost OpenRouter reports, so they need nothing here. Unlisted models are logged as "unpriced".
-# llm_pricing:
-#   gemini-4-neon: { input: 0.00, output: 0.00, cache_read: 0.00 }
+# Gemini 4 Neon: Google's list price as passed through by OpenRouter (checked 2026-12-16); thinking bills as output.
+llm_pricing:
+  gemini-4-neon: { input: 3.00, output: 15.00, cache_read: 0.15 }

@@ -454,6 +454,8 @@ def test_agent_runs_on_an_openrouter_model(tmpdb):
     assert first["model"] == "openai/gpt-6.3-astra" and first["reasoning"] == {"effort": "high"}
     assert first["messages"][0]["role"] == "system" and "risk reviewer" in first["messages"][0]["content"]
     assert {t["function"]["name"] for t in first["tools"]} == {t["name"] for t in agent.TOOLS}
+    assert first["session_id"].startswith("agent:") and ":turn" not in first["session_id"]
+    assert {b["session_id"] for b in fake.sent} == {first["session_id"]}   # same session every turn, for caching
     second = fake.sent[1]["messages"]
     tool_msgs = [m for m in second if m["role"] == "tool"]
     assert [m["tool_call_id"] for m in tool_msgs] == ["c1", "c2"]
@@ -473,3 +475,94 @@ def test_agent_provider_must_be_known(tmpdb):
     s.raw["agent"] = {"provider": "nope", "model": "x"}
     with pytest.raises(RuntimeError, match="not supported"):
         agent.investigate(s, "brief", agent.Toolbox(s, _closes()), run_ref="t")
+
+
+class FakeGemini:
+    """Plays back Gemini generateContent responses and records each request (url, body)."""
+
+    def __init__(self, parts_list, cache_status=None):
+        self.replies, self.sent, self.cache_status = list(parts_list), [], cache_status
+
+    def post(self, url, json=None, headers=None, timeout=None):
+        import copy
+        self.sent.append((url, copy.deepcopy(json)))
+        if url.endswith("/cachedContents"):
+            ok = self.cache_status == 200
+            data = {"name": "cachedContents/abc", "usageMetadata": {"totalTokenCount": 3300}} if ok else {}
+            return NS(status_code=self.cache_status, json=lambda: data, text="no",
+                      raise_for_status=(lambda: None) if ok else _raise)
+        reply = self.replies.pop(0)
+        if isinstance(reply, int):   # an HTTP error status, e.g. 503
+            return NS(status_code=reply, json=lambda: {}, text="busy", raise_for_status=_raise)
+        data = {"candidates": [{"content": {"role": "model", "parts": reply}, "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 4000, "cachedContentTokenCount": 3000,
+                                  "candidatesTokenCount": 100, "thoughtsTokenCount": 100},
+                "modelVersion": "gemini-4-neon", "responseId": "r1"}
+        return NS(status_code=200, json=lambda: data, raise_for_status=lambda: None, text="")
+
+
+def _raise():
+    raise RuntimeError("HTTP error")
+
+
+def _fc(name, args, sig=None):
+    return {"functionCall": {"name": name, "args": args}} | ({"thoughtSignature": sig} if sig else {})
+
+
+def test_agent_runs_on_gemini_directly(tmpdb, monkeypatch):
+    from retire import llmlog, usage
+    monkeypatch.setattr(agent.time, "sleep", lambda s: None)
+    monkeypatch.setitem(llmlog.PRICING, "gemini-4-neon", {"input": 3.0, "output": 15.0, "cache_read": 0.15})
+    s = _settings(max_holding_weight_pct=99)
+    s.raw["agent"] = {"provider": "gemini", "model": "gemini-4-neon", "effort": "low", "max_tokens": 4000}
+    fake = FakeGemini([
+        [_fc("sizing", {"ticker": "AAA"}, sig="SIG1"), _fc("price_history", {"ticker": "AAA"})],
+        503,                                                 # retried
+        [{"text": "thinking out loud", "thoughtSignature": "SIG2"}],   # no call: nudged
+        [_fc("submit_answer", ANSWER, sig="SIG3")],
+    ])
+    out = agent.review_alert(s, _alert(tmpdb), _closes(), ["big move"], mode="backfill", client=fake)
+    url, first = fake.sent[0]
+    assert url.endswith("/models/gemini-4-neon:generateContent")
+    assert first["generationConfig"] == {"maxOutputTokens": 4000, "thinkingConfig": {"thinkingLevel": "low"}}
+    assert "risk reviewer" in first["systemInstruction"]["parts"][0]["text"]
+    assert {d["name"] for d in first["tools"][0]["functionDeclarations"]} == {t["name"] for t in agent.TOOLS}
+    bodies = [b for _, b in fake.sent]
+    assert all(b["systemInstruction"] == first["systemInstruction"] and b["tools"] == first["tools"] for b in bodies)
+    second = bodies[1]["contents"]
+    assert second[1] == {"role": "model", "parts": [_fc("sizing", {"ticker": "AAA"}, sig="SIG1"),
+                                                     _fc("price_history", {"ticker": "AAA"})]}   # signature kept
+    resp = [p["functionResponse"] for p in second[2]["parts"]]
+    assert [r["name"] for r in resp] == ["sizing", "price_history"]
+    assert "result" in resp[0]["response"] and "error" in resp[1]["response"]   # price_history without days
+    assert bodies[2] == bodies[1]                              # the 503 retry sent the same request
+    assert bodies[3]["contents"][-1]["parts"][-1]["text"].startswith("Please call submit_answer")
+    assert out["answer"].decision == "TRIM" and out["turns"] == 3
+    per_turn = (1000 * 3.0 + 200 * 15.0 + 3000 * 0.15) / 1e6
+    assert abs(out["cost_usd"] - 3 * per_turn) < 1e-9 and usage.month_to_date_usd() >= 3 * per_turn
+    with db.connect() as conn:
+        assert conn.execute("SELECT model FROM decisions WHERE model LIKE 'agent_%'").fetchone()[0] == \
+            "agent_gemini-4-neon"
+    with llmlog.connect() as conn:
+        logged = conn.execute("SELECT cached_tokens, ok FROM llm_calls WHERE provider='gemini' ORDER BY id").fetchall()
+    assert [r[1] for r in logged] == [1, 0, 1, 1]               # the 503 is logged as a failed call
+    assert [r[0] for r in logged if r[1]] == [3000, 3000, 3000]
+
+
+def test_gemini_explicit_cache_and_fallback(tmpdb):
+    agent._GEMINI_CACHES.clear()
+    c = agent.DEFAULTS | {"provider": "gemini", "model": "gemini-4-neon", "effort": "low", "cache": "explicit"}
+    ok = FakeGemini([[{"text": "hi"}]], cache_status=200)
+    chat = agent._GeminiChat(c, ok)
+    chat.start("brief")
+    chat.turn(1, "agent:x:turn1", None, None)
+    _, body = ok.sent[-1]
+    assert body["cachedContent"] == "cachedContents/abc" and "systemInstruction" not in body and "tools" not in body
+    agent._GEMINI_CACHES.clear()
+    refused = FakeGemini([[{"text": "hi"}]], cache_status=400)
+    chat = agent._GeminiChat(c, refused)
+    chat.start("brief")
+    chat.turn(1, "agent:y:turn1", None, None)
+    _, body = refused.sent[-1]
+    assert "cachedContent" not in body and body["systemInstruction"] and body["tools"]   # fell back to implicit
+    agent._GEMINI_CACHES.clear()

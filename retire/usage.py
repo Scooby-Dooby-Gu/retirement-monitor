@@ -87,6 +87,21 @@ def record_usd(model_id: str, u: dict, purpose: str, *, ref: str | None = None, 
         return 0.0
 
 
+def record_tokens(model_id: str, purpose: str, *, input_tokens: int, output_tokens: int, cache_read_tokens: int = 0,
+                  cost_usd: float = 0.0, ref: str | None = None, alert_id=None, seconds: float | None = None) -> float:
+    """Log one call whose tokens and cost were worked out by the caller (e.g. Gemini direct). Returns the cost."""
+    try:
+        with db.connect() as conn:
+            db.save_usage(conn, {"model_id": model_id, "purpose": purpose, "ref": ref, "alert_id": alert_id,
+                                 "input_tokens": input_tokens, "output_tokens": output_tokens, "cache_write_tokens": 0,
+                                 "cache_read_tokens": cache_read_tokens, "cost_usd": float(cost_usd or 0.0),
+                                 "seconds": seconds})
+        return float(cost_usd or 0.0)
+    except Exception:  # noqa: BLE001
+        log.exception("could not record usage")
+        return 0.0
+
+
 def record(model_id: str, usage_obj, purpose: str, *, ref: str | None = None, alert_id=None,
            seconds: float | None = None) -> float:
     """Log one call. Returns its cost in USD (0.0 if it couldn't be recorded)."""

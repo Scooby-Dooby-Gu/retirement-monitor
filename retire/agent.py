@@ -518,8 +518,11 @@ class _OpenRouterChat:
         c, t0 = self.c, time.monotonic()
         reasoning = {"effort": c["effort"]}
         max_tokens = int(c.get("max_tokens", 16000))
+        # One session per investigation: OpenRouter then keeps every turn on the same upstream provider, so
+        # turn 2+ re-read the shared prefix (system, tools, earlier turns) from that provider's prompt cache.
+        session = ref.rsplit(":turn", 1)[0][:256]
         body = {"model": c["model"], "max_tokens": max_tokens, "reasoning": reasoning, "usage": {"include": True},
-                "tools": self.tools, "tool_choice": "auto", "messages": self.messages}
+                "session_id": session, "tools": self.tools, "tool_choice": "auto", "messages": self.messages}
         with llmlog.call("openrouter_chat", c["model"], "agent", system=self.messages[0]["content"], prompt=self.messages[-1].get("content"),
                          request=body | {"tools": [t["name"] for t in TOOLS]}, ref=ref, alert_id=alert_id,
                          settings={**reasoning, "max_tokens": max_tokens, "turn": n, "tool_calls": tool_calls}) as lc:
@@ -566,14 +569,151 @@ class _OpenRouterChat:
         self.messages.append({"role": "user", "content": text})
 
 
-CHATS = {"anthropic": _AnthropicChat, "openrouter_chat": _OpenRouterChat}
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta"
+_GEMINI_CACHES: dict[str, tuple[str | None, float]] = {}   # prefix hash -> (cachedContents name or None, expiry)
+
+
+class _GeminiChat:
+    """Google's Gemini API directly (generateContent): functionDeclarations, functionCall / functionResponse parts.
+
+    The static prefix (system prompt, research brief, tools) always goes first and is byte-identical on every
+    call, so Gemini's implicit cache can re-read it. `cache: explicit` in config also tries an explicit
+    cachedContents entry for that prefix (TTL `cache_ttl_seconds`); if Google refuses (model not supported,
+    prefix too short) it falls back to implicit caching and remembers that for the process.
+    Model turns are sent back exactly as received, thought signatures included: Gemini requires them between
+    function calls. `client` is anything with httpx's post() (a test double in tests)."""
+
+    provider = "gemini"
+    RETRY_STATUS = (429, 500, 502, 503, 504)
+
+    def __init__(self, c: dict, client):
+        if client is None and not env("GEMINI_API_KEY"):
+            raise RuntimeError("GEMINI_API_KEY is not set in .env")
+        self.c, self.http, self.contents = c, client or httpx, []
+        self.model = c["model"].split("/")[-1]          # accept google/gemini-4-neon too
+        self.system = {"parts": [{"text": system_prompt(c)}]}
+        self.tools = [{"functionDeclarations": [{"name": t["name"], "description": t["description"],
+                                                 "parametersJsonSchema": t["input_schema"]} for t in TOOLS]}]
+
+    def _headers(self) -> dict:
+        return {"x-goog-api-key": env("GEMINI_API_KEY") or "", "Content-Type": "application/json"}
+
+    def _cached_prefix(self) -> str | None:
+        """Name of an explicit cache for the static prefix, or None to rely on implicit caching."""
+        if self.c.get("cache", "implicit") != "explicit":
+            return None
+        import hashlib
+        key = hashlib.sha256(json.dumps([self.model, self.system, self.tools], sort_keys=True).encode()).hexdigest()
+        name, expires = _GEMINI_CACHES.get(key, (None, 0.0))
+        ttl = int(self.c.get("cache_ttl_seconds", 600))
+        if time.time() < expires - 30:
+            return name
+        body = {"model": f"models/{self.model}", "systemInstruction": self.system, "tools": self.tools,
+                "toolConfig": {"functionCallingConfig": {"mode": "AUTO"}}, "ttl": f"{ttl}s"}
+        try:
+            with llmlog.call("gemini", self.model, "agent_cache", request=body | {"tools": [t["name"] for t in TOOLS]},
+                             settings={"ttl_seconds": ttl}) as lc:
+                r = self.http.post(f"{GEMINI_URL}/cachedContents", json=body, headers=self._headers(),
+                                   timeout=self.c["timeout_seconds"])
+                lc.http(r)
+                r.raise_for_status()
+                data = r.json()
+                lc.rec["response_json"] = llmlog._dumps(data)
+                lc.rec["cache_write_tokens"] = (data.get("usageMetadata") or {}).get("totalTokenCount")
+            name = data["name"]
+            log.info("Gemini explicit cache %s for %ss", name, ttl)
+            _GEMINI_CACHES[key] = (name, time.time() + ttl)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Gemini explicit cache refused (%s); using implicit caching", str(exc)[:200])
+            _GEMINI_CACHES[key] = (None, time.time() + 6 * 3600)   # don't retry on every call
+            name = None
+        return name
+
+    def start(self, brief: str) -> None:
+        self.contents = [{"role": "user", "parts": [{"text": brief}]}]
+
+    def turn(self, n: int, ref: str, alert_id, tool_calls) -> tuple[list, float]:
+        c, t0 = self.c, time.monotonic()
+        max_tokens = int(c.get("max_tokens", 16000))
+        gen = {"maxOutputTokens": max_tokens, "thinkingConfig": {"thinkingLevel": c["effort"]}}
+        cache = self._cached_prefix()
+        body = ({"cachedContent": cache} if cache else
+                {"systemInstruction": self.system, "tools": self.tools,
+                 "toolConfig": {"functionCallingConfig": {"mode": "AUTO"}}})
+        body |= {"contents": self.contents, "generationConfig": gen}
+        settings = {"effort": c["effort"], "max_tokens": max_tokens, "turn": n, "tool_calls": tool_calls,
+                    "cache": "explicit" if cache else "implicit"}
+        url = f"{GEMINI_URL}/models/{self.model}:generateContent"
+        for attempt in range(1, 4):
+            with llmlog.call("gemini", self.model, "agent", system=self.system["parts"][0]["text"],
+                             prompt=self.contents[-1]["parts"], ref=ref, alert_id=alert_id,
+                             request={k: v for k, v in body.items() if k != "tools"} | {"tools": [t["name"] for t in TOOLS]},
+                             settings=settings | {"attempt": attempt}) as lc:
+                r = self.http.post(url, json=body, headers=self._headers(), timeout=c["timeout_seconds"])
+                lc.http(r)
+                if r.status_code in self.RETRY_STATUS and attempt < 3:
+                    lc.fail(f"HTTP {r.status_code}; retrying")
+                else:
+                    r.raise_for_status()
+                    data = r.json()
+                    lc.gemini(data)
+                    cost = lc.rec.get("cost_usd") or 0.0
+                    break
+            time.sleep(2 ** attempt)
+        u = data.get("usageMetadata") or {}
+        cached = u.get("cachedContentTokenCount") or 0
+        usage.record_tokens(data.get("modelVersion") or self.model, "agent", ref=ref, alert_id=alert_id,
+                            input_tokens=(u.get("promptTokenCount") or 0) - cached, cache_read_tokens=cached,
+                            output_tokens=(u.get("candidatesTokenCount") or 0) + (u.get("thoughtsTokenCount") or 0),
+                            cost_usd=cost, seconds=round(time.monotonic() - t0, 1))
+        if not data.get("candidates"):
+            raise RuntimeError(f"{self.model} returned no answer: {(data.get('promptFeedback') or {})}")
+        cand = data["candidates"][0]
+        content = cand.get("content") or {}
+        parts = content.get("parts") or []
+        calls = [p["functionCall"] for p in parts if p.get("functionCall")]
+        reason = cand.get("finishReason")
+        if reason in ("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "RECITATION"):
+            raise RuntimeError(f"{self.model} declined: {reason}")
+        if reason == "MAX_TOKENS" and not calls:
+            raise RuntimeError(f"{self.model} ran out of output tokens")
+        if parts:   # verbatim, thought signatures included
+            self.contents.append({"role": "model", "parts": parts})
+        out = []
+        for i, fc in enumerate(calls):
+            args = fc.get("args") or {}
+            if not isinstance(args, dict):
+                args = ValueError("arguments must be a JSON object")
+            out.append((fc.get("id") or f"{fc.get('name')}#{i}", fc.get("name"), args))
+        self._names = {cid: name for cid, name, _ in out}
+        return out, cost
+
+    def reply(self, results: list, note: str | None) -> None:
+        parts = []
+        for i, text, err in results:
+            fr = {"name": self._names.get(i, str(i).split("#")[0]), "response": {"error" if err else "result": text}}
+            if "#" not in str(i):
+                fr["id"] = i
+            parts.append({"functionResponse": fr})
+        if note:
+            parts.append({"text": note})
+        self.contents.append({"role": "user", "parts": parts})
+
+    def nudge(self, text: str) -> None:
+        if self.contents and self.contents[-1]["role"] == "user":   # no model turn came back: add to ours
+            self.contents[-1]["parts"].append({"text": text})
+        else:
+            self.contents.append({"role": "user", "parts": [{"text": text}]})
+
+
+CHATS = {"anthropic": _AnthropicChat, "openrouter_chat": _OpenRouterChat, "gemini": _GeminiChat}
 
 
 def investigate(settings: Settings, brief: str, toolbox: Toolbox, *, run_ref: str, alert_id=None,
                 client=None) -> dict:
     """Run the agent with tools until it submits an answer. Returns {answer, tool_log, cost_usd, turns, seconds}.
 
-    The model comes from config `agent` (provider anthropic or openrouter_chat). The loop, the tools and the
+    The model comes from config `agent` (provider anthropic, gemini or openrouter_chat). The loop, the tools and the
     checks on the answer are the same for every provider. Raises RuntimeError on refusal, a missing key, or no
     answer within max_turns.
     """

@@ -160,8 +160,11 @@ threshold), a serious news tag, Gemma unsure, or a limit crossed (1-day VaR 4%, 
 - The agent never picks share counts itself: it chooses a sizing method (risk budget, inverse volatility, a limit,
   a volatility spike, scale out by 1/4, 1/3 or 1/2, or exit) and code computes the shares. Methods and limits: `config.yaml` `sizing`.
 - The alert email goes out first, naming the model taking a closer look; its plan follows in a second email.
-- The investigating agent can run on any tool-calling model: `agent.provider: openrouter_chat` and `agent.model`
-  (e.g. `openai/gpt-6.3-astra`) in `config.yaml`, or `retire escalate --alert N --dry-run --agent-model MODEL` to try one.
+- The investigating agent runs on Gemini 4 Neon through Google's API directly (`agent.provider: gemini`, key
+  `GEMINI_API_KEY`). The fixed start of every turn (instructions, sizing brief, tools) is sent first and unchanged, so
+  Google bills it at the cached rate from the second turn on (`agent.cache`). It can also run on Claude
+  (`provider: anthropic`) or any tool-calling model on OpenRouter (`provider: openrouter_chat`, e.g.
+  `openai/gpt-6.3-astra`), or try one with `retire escalate --alert N --dry-run --agent-model MODEL`.
 - Every paid model call is logged with its tokens and cost (prices in `config.yaml` `anthropic_pricing`). The
   weekly review and the monthly recap include a one-line usage summary.
 - Set `SEC_CONTACT` in `.env` (e.g. `Your Name you@example.com`) so triage and the agent can read SEC filings.

@@ -308,8 +308,13 @@ def _call_gemini(cfg: dict, req: dict, timeout: float):
         "contents": [{"role": "user", "parts": [{"text": req["user"]}]}],
         "generationConfig": {"responseMimeType": "application/json", "responseJsonSchema": req["schema"]},
     }
+    if cfg.get("effort"):        # Gemini 4: thinkingLevel low | medium | high
+        body["generationConfig"]["thinkingConfig"] = {"thinkingLevel": cfg["effort"]}
+    if cfg.get("max_tokens"):    # thinking + answer
+        body["generationConfig"]["maxOutputTokens"] = int(cfg["max_tokens"])
     headers = {"x-goog-api-key": env("GEMINI_API_KEY")}
-    logged = dict(system=req["system"], prompt=req["user"], settings={"prompt": req["version"]})
+    logged = dict(system=req["system"], prompt=req["user"],
+                  settings={"prompt": req["version"], "effort": cfg.get("effort"), "max_tokens": cfg.get("max_tokens")})
 
     def attempt():
         with llmlog.call("gemini", cfg["model"], "decision", request=body, **logged) as lc:
@@ -326,7 +331,7 @@ def _call_gemini(cfg: dict, req: dict, timeout: float):
     out = attempt()
     if out is None:
         # Older API surface: put the schema in the prompt instead; validation below still enforces it.
-        body["generationConfig"] = {"responseMimeType": "application/json"}
+        body["generationConfig"].pop("responseJsonSchema")
         body["contents"][0]["parts"][0]["text"] += "\n\nRespond with JSON matching: " + json.dumps(req["schema"])
         out = attempt()
         if out is None:
