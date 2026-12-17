@@ -298,7 +298,7 @@ def cmd_evalset(settings, args) -> None:
 
     out = Path(args.out)
     print(json.dumps(evalset.build(settings, out, start=args.start, limit=args.limit), indent=2))
-    print(f"Next: python -m retire --db {out} decide --models opus jev opus_v2 jev_v2\n"
+    print(f"Next: python -m retire --db {out} decide --models opus jev astra\n"
           f"      python -m retire --db {out} backtest --no-update")
 
 

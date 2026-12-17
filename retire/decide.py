@@ -41,10 +41,6 @@ DEFAULT_MODELS = {
     "opus": {"provider": "anthropic", "model": "claude-opus-5-5", "effort": "high"},
     "gemini_neon": {"provider": "gemini", "model": "gemini-4-neon"},
     "jev": {"provider": "openrouter_decisions", "model": "typesafe/jev-1.14"},
-    # Prompt v2 variants for comparison runs (live: false = not asked on live alerts).
-    "opus_v2": {"provider": "anthropic", "model": "claude-opus-5-5", "effort": "high", "prompt": "v2", "live": False},
-    "gemini_neon_v2": {"provider": "gemini", "model": "gemini-4-neon", "prompt": "v2", "live": False},
-    "jev_v2": {"provider": "openrouter_decisions", "model": "typesafe/jev-1.14", "prompt": "v2", "live": False},
 }
 KEY_FOR = {"anthropic": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY", "openrouter_decisions": "OPENROUTER_API_KEY", "openrouter_chat": "OPENROUTER_API_KEY"}
 HORIZON_DAYS = 20
@@ -84,55 +80,6 @@ Be decisive and calibrated: p_sell is your probability that SELL is the better c
 should go with SELL and p_sell < 0.5 with HOLD."""
 
 
-class DecisionV2(BaseModel):
-    reasoning: str
-    p_lower: float
-    p_lag_market: float
-    decision: Literal["SELL", "HOLD"]
-
-
-SCHEMA_V2 = {
-    "type": "object",
-    "properties": {
-        # Reasoning first, so the probabilities are written after the model has worked through the evidence.
-        "reasoning": {"type": "string", "description": "4 to 8 plain sentences. Start with the base rate you "
-                      "used, then say how the news and the market backdrop move you away from it."},
-        "p_lower": {"type": "number", "description": "Probability (0 to 1) that the stock closes LOWER than the "
-                    "current price 20 trading days from now."},
-        "p_lag_market": {"type": "number", "description": "Probability (0 to 1) that the stock does WORSE than "
-                         "the S&P 500 (SPY) over the next 20 trading days."},
-        "decision": {"type": "string", "enum": ["SELL", "HOLD"],
-                     "description": "SELL if p_lower >= 0.5, otherwise HOLD."},
-    },
-    "required": ["reasoning", "p_lower", "p_lag_market", "decision"],
-    "additionalProperties": False,
-}
-
-SYSTEM_V2 = f"""You estimate short-term risk for {owners.portfolio()}. {owners.facts()}
-
-One holding just made an unusually large move compared \
-with its sector. The couple will either SELL the whole position at the current price or HOLD it. Buying more \
-is not an option.
-
-Give two probabilities for the next {HORIZON_DAYS} trading days:
-- p_lower: the stock closes below the current price. This is the risk-off question and decides the call: \
-SELL if p_lower >= 0.5, HOLD otherwise.
-- p_lag_market: the stock does worse than the S&P 500. This separates company risk from market risk.
-
-How to estimate them:
-1. Start from the base rates in the data: how often this stock, and the portfolio's other holdings, were \
-lower or lagged the S&P 500 {HORIZON_DAYS} days after past moves of the same direction, and how often this \
-stock is lower over any {HORIZON_DAYS}-day stretch. Small samples (under about 8 cases) deserve less weight.
-2. Adjust for the market backdrop. A falling or volatile market drags most stocks down whatever their news; \
-this mainly moves p_lower.
-3. Adjust for the company news: does it change expected earnings or cash flow, or is it noise? Is the move \
-likely already fully priced in? This mainly moves p_lag_market.
-
-After large one-day moves, both continuation and reversal are common; neither is the default. Give your \
-honest probabilities: far from 0.5 when the evidence is strong, near 0.5 when it is not. Use only the data \
-provided and what was knowable on the alert date, not knowledge of later events."""
-
-
 def _f(x: float, nd: int = 1, suffix: str = "") -> str:
     return "n/a" if x is None or (isinstance(x, float) and math.isnan(x)) else f"{x:+.{nd}f}{suffix}"
 
@@ -167,8 +114,6 @@ def build_context(settings: Settings, alert, closes: pd.DataFrame) -> dict:
         "news_headline": llm.get("headline"), "news_summary": llm.get("summary"),
         "catalyst": llm.get("catalyst_type"), "news_confidence": llm.get("confidence"),
         "sources": [s.get("title") for s in ((tri or {}).get("items") or (tri or {}).get("sources") or [])][:12],
-        "market": analytics.market_backdrop(closes, bench, d),
-        "base_rates": analytics.base_rates(closes, settings, t, d, 1 if alert["raw_pct"] > 0 else -1, HORIZON_DAYS),
     }
 
 
@@ -208,78 +153,31 @@ Position (both accounts): {c['qty']:.0f} shares worth about ${c['value']:,.0f}, 
 Decide: SELL the whole position now, or HOLD it."""
 
 
-def _r(x, nd=1):
-    return None if x is None or (isinstance(x, float) and math.isnan(x)) else round(float(x), nd)
-
-
-def facts_v2(c: dict) -> dict:
-    """The same facts as the v2 prose prompt, as a structured object (Jev's preferred input)."""
-    s, m = c["stats"], c["market"]
-    return {
-        "alert": {"date": c["date"], "time_et": c["time_et"], "stock": f"{c['name']} ({c['ticker']})",
-                  "move_today_pct": _r(c["raw_pct"]), "move_not_explained_by_sector_pct": _r(c["abnormal_pct"]),
-                  "move_size_vs_typical_day": _r(abs(c["z"])), "price_now": _r(c["price"], 2)},
-        "news": {"catalyst": c["catalyst"], "headline": c["news_headline"], "summary": c["news_summary"],
-                 "headlines": c["sources"]} if (c["news_headline"] or c["sources"]) else "no news available",
-        "base_rates": c["base_rates"],
-        "market_backdrop": {k: (_r(v) if not isinstance(v, str) else v) for k, v in m.items()},
-        "stock_before_today": {"chg_5d_pct": _r(s["chg_5d_pct"]), "chg_20d_pct": _r(s["chg_20d_pct"]),
-                               "chg_60d_pct": _r(s["chg_60d_pct"]), "chg_1y_pct": _r(s["chg_250d_pct"]),
-                               "from_52w_high_pct": _r(s["drawdown_from_52w_high_pct"]),
-                               "volatility_ann_pct": _r(s["vol_ann_pct"], 0), "beta_spy": _r(s["beta_spy"], 2),
-                               "beta_sector": _r(s["beta_sector"], 2), "var95_1d_pct": _r(s["var95_1d_pct"])},
-        "position": {"shares": c["qty"], "value_usd": round(c["value"]), "share_of_portfolio_pct": _r(c["weight_pct"]),
-                     "gain_vs_cost_pct": _r(c["unrealized_pct"])},
-    }
-
-
-def render_prompt_v2(c: dict) -> str:
-    return ("Data for this alert (percentages are percent; base_rates use only outcomes known before the "
-            "alert date):\n\n" + json.dumps(facts_v2(c), indent=1) +
-            f"\n\nEstimate p_lower and p_lag_market for the next {HORIZON_DAYS} trading days and make the call.")
-
-
-def build_request(c: dict, version: str, brief: bool = False) -> dict:
-    """The request for one prompt version. brief=True adds the research brief (playbook.for_decisions) to the
-    system prompt (and to Jev's state) and tags the version, e.g. v1+b1, so the scoreboard keeps them apart."""
-    req = _build_request(c, version)
+def build_request(c: dict, brief: bool = False) -> dict:
+    """The request for one alert. brief=True adds the research brief (playbook.for_decisions) to the system
+    prompt (and to Jev's state) and tags the version v1+<brief>, so the scoreboard keeps them apart."""
+    system, user = SYSTEM, render_prompt(c)
+    req = {"ctx": c, "version": "v1", "system": system, "user": user, "schema": SCHEMA, "parse": Decision,
+           "jev_state": system + "\n\n" + user,
+           "jev_instructions": f"Should the owners sell the whole position now, or hold it, judged over the "
+                               f"next {HORIZON_DAYS} trading days? Buying more is not allowed.",
+           "jev_criteria": {
+               "SELL": "The stock is likely to be lower in a month; exiting now reduces risk.",
+               "HOLD": "The stock is likely to be flat or higher in a month; selling now would lock in a worse price."}}
     if brief:
         text = playbook.for_decisions()
-        req["system"] = req["system"] + "\n\n" + text
-        if isinstance(req["jev_state"], str):
-            req["jev_state"] = req["jev_state"] + "\n\n" + text
-        else:
-            req["jev_state"] = dict(req["jev_state"], research_brief=text)
-        req["base_version"], req["version"] = version, f"{version}+{playbook.BRIEF_VERSION}"
+        req["system"] += "\n\n" + text
+        req["jev_state"] += "\n\n" + text
+        req["version"] = f"v1+{playbook.BRIEF_VERSION}"
     return req
 
 
-def _build_request(c: dict, version: str) -> dict:
-    if version == "v1":
-        return {"ctx": c, "version": "v1", "system": SYSTEM, "user": render_prompt(c), "schema": SCHEMA, "parse": Decision,
-                "jev_state": SYSTEM + "\n\n" + render_prompt(c),
-                "jev_instructions": f"Should the couple sell the whole position now, or hold it, judged over the "
-                                    f"next {HORIZON_DAYS} trading days? Buying more is not allowed.",
-                "jev_criteria": {
-                    "SELL": "The stock is likely to be lower in a month; exiting now reduces risk.",
-                    "HOLD": "The stock is likely to be flat or higher in a month; selling now would lock in a worse price."}}
-    return {"ctx": c, "version": "v2", "system": SYSTEM_V2, "user": render_prompt_v2(c), "schema": SCHEMA_V2, "parse": DecisionV2,
-            "jev_state": facts_v2(c),
-            "jev_instructions": f"Twenty trading days after this alert, where will the stock close compared with "
-                                f"price_now? Use base_rates as the starting point, then the market backdrop and news.",
-            "jev_criteria": {"SELL": "Below price_now.", "HOLD": "At or above price_now."},
-            "jev_lag": True}
-
-
 # --------------------------------------------------------------------------------------------
-# Providers. Each returns (dict with decision, p_sell, p_lag_market, reasoning; model_id; raw_json).
+# Providers. Each returns (dict with decision, p_sell, reasoning; model_id; raw_json).
 # --------------------------------------------------------------------------------------------
 
-def _norm(d: BaseModel) -> dict:
-    p = getattr(d, "p_lower", None)
-    p = d.p_sell if p is None else p
-    return {"decision": d.decision, "p_sell": p, "p_lag_market": getattr(d, "p_lag_market", None),
-            "reasoning": d.reasoning}
+def _norm(d: Decision) -> dict:
+    return {"decision": d.decision, "p_sell": d.p_sell, "reasoning": d.reasoning}
 
 
 def _call_anthropic(cfg: dict, req: dict, timeout: float):
@@ -353,13 +251,6 @@ def _parse_gemini(cfg: dict, req: dict, data: dict):
 def _call_openrouter_decisions(cfg: dict, req: dict, timeout: float):
     """Jev is a decision model on OpenRouter's Decisions API: typed choice + probabilities, no prose."""
     questions = {"action": {"type": "choice", "instructions": req["jev_instructions"], "criteria": req["jev_criteria"]}}
-    if req.get("jev_lag"):
-        questions["vs_market"] = {
-            "type": "choice",
-            "instructions": f"Over the next {HORIZON_DAYS} trading days, will this stock do better or worse than "
-                            f"the S&P 500?",
-            "criteria": {"WORSE": "The stock's return is below the S&P 500's.",
-                         "BETTER": "The stock's return is equal to or above the S&P 500's."}}
     body = {"model": cfg["model"], "state": req["jev_state"], "questions": questions}
     with llmlog.call("openrouter_decisions", cfg["model"], "decision", prompt=req["jev_state"], request=body,
                      settings={"prompt": req["version"]}) as lc:
@@ -379,13 +270,9 @@ def _parse_jev(cfg: dict, data: dict):
         raise RuntimeError(f"no choice returned: {json.dumps(a)[:300]}")
     probs = a.get("probabilities") or {}
     p_sell = float(probs.get("SELL", 1.0 if a["choice"] == "SELL" else 0.0))
-    lag = answers.get("vs_market") or {}
-    p_lag = (lag.get("probabilities") or {}).get("WORSE")
     reasoning = (f"Jev returns no written reasoning. Probabilities: SELL {p_sell:.2f}, "
-                 f"HOLD {float(probs.get('HOLD', 1 - p_sell)):.2f}; confidence {a.get('confidence', 'n/a')}."
-                 + (f" Worse than S&P 500: {float(p_lag):.2f}." if p_lag is not None else ""))
-    return ({"decision": a["choice"], "p_sell": p_sell, "p_lag_market": float(p_lag) if p_lag is not None else None,
-             "reasoning": reasoning}, data.get("model", cfg["model"]), json.dumps(data))
+                 f"HOLD {float(probs.get('HOLD', 1 - p_sell)):.2f}; confidence {a.get('confidence', 'n/a')}.")
+    return ({"decision": a["choice"], "p_sell": p_sell, "reasoning": reasoning}, data.get("model", cfg["model"]), json.dumps(data))
 
 
 def _call_openrouter_chat(cfg: dict, req: dict, timeout: float):
@@ -433,8 +320,7 @@ def ask_one(label: str, cfg: dict, req: dict | str, timeout: float = 120) -> dic
     if isinstance(req, str):
         req = {"version": "v1", "system": SYSTEM, "user": req, "schema": SCHEMA, "parse": Decision,
                "jev_state": SYSTEM + "\n\n" + req, "jev_instructions": "", "jev_criteria": {"SELL": "", "HOLD": ""}}
-    prompt = (json.dumps(req["jev_state"]) if cfg["provider"] == "openrouter_decisions" and req.get("base_version", req["version"]) != "v1"
-              else req["user"])
+    prompt = req["user"]
     row = {"model": label, "model_id": cfg["model"], "prompt": f"[{req['version']}]\n{prompt}"}
     key = KEY_FOR[cfg["provider"]]
     if not env(key):
@@ -450,7 +336,7 @@ def ask_one(label: str, cfg: dict, req: dict | str, timeout: float = 120) -> dic
         p = clip(dec["p_sell"])
         # The call must agree with the probability; the probability wins if a model contradicts itself.
         decision = "SELL" if p >= 0.5 else "HOLD"
-        row |= {"decision": decision, "p_sell": p, "p_lag_market": clip(dec.get("p_lag_market")),
+        row |= {"decision": decision, "p_sell": p,
                 "reasoning": dec["reasoning"].strip(), "model_id": model_id, "raw": raw}
     except Exception as exc:  # noqa: BLE001
         msg = f"{type(exc).__name__}: {exc}"
@@ -490,7 +376,7 @@ def _ask(settings: Settings, ctx: dict, labels: list[str]) -> list[dict]:
     brief = bool((settings.raw.get("decisions") or {}).get("brief", True))   # research brief in every prompt
     # Each worker runs in a copy of this context, so its logged calls keep the alert and run labels.
     with ThreadPoolExecutor(max_workers=max(len(labels), 1)) as pool:
-        return list(pool.map(lambda m, lc: lc.run(ask_one, m, cfgs[m], build_request(ctx, cfgs[m].get("prompt", "v1"), brief),
+        return list(pool.map(lambda m, lc: lc.run(ask_one, m, cfgs[m], build_request(ctx, brief),
                                                   timeout),
                              labels, [llmlog.snapshot() for _ in labels]))
 

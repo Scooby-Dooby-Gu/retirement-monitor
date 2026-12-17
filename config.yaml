@@ -95,11 +95,6 @@ decisions:
     astra:       { provider: openrouter_chat,      model: openai/gpt-6.3-astra, effort: high, live: false }   # backtest only for now
     neon_or:     { provider: openrouter_chat,      model: google/gemini-4-neon, effort: low, max_tokens: 4000, live: false }   # Gemini 4 Neon via OpenRouter (effort high cost ~3.5x Astra: long thinking)
     neon_budget: { provider: openrouter_chat,      model: google/gemini-4-neon, reasoning_max_tokens: 1000, max_tokens: 4000, live: false }   # thinking budget 1,000: Neon ignored it in a 10-alert test on 2026-12-12 (avg 2,400 thinking tokens, 1 answer cut off); use neon_or
-    # Prompt v2 (base rates, market backdrop, neutral framing, two probabilities). live: false = only
-    # asked when named, e.g. `retire decide --models opus_v2 jev_v2`.
-    opus_v2:        { provider: anthropic,            model: claude-opus-5-5, effort: high, prompt: v2, live: false }
-    gemini_neon_v2: { provider: gemini,               model: gemini-4-neon, prompt: v2, live: false }
-    jev_v2:         { provider: openrouter_decisions, model: typesafe/jev-1.14, prompt: v2, live: false }
 
 # ---------------------------------------------------------------------------------------------
 # Three tiers. 1) code: prices, risk numbers, limits (every 15 minutes). 2) Gemma: news summary,

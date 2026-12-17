@@ -108,33 +108,18 @@ def test_jev_response_parsing(monkeypatch):
     assert row["decision"] == "HOLD" and row["p_sell"] == pytest.approx(0.3)
 
 
-def test_base_rates_use_only_known_outcomes():
-    s = _settings()
-    c = _closes(n=500, seed=2)
-    day = c.index[-10].strftime("%Y-%m-%d")
-    a = analytics.base_rates(c, s, "AAA", day, -1)
-    c2 = c.copy()
-    c2.iloc[-30:] *= 0.5   # crash in the last 30 days: outcomes not yet known 20 days before `day` must not count
-    cut = analytics.base_rates(c2.loc[:c.index[-31]], s, "AAA", day, -1)
-    assert a["this_stock_after_similar_moves"]["n"] >= cut["this_stock_after_similar_moves"]["n"]
-    for e in [a, cut]:
-        assert e["this_stock_any_20d_window"]["n"] > 0
-
-
-def test_v2_prompt_and_parse(monkeypatch):
+def test_call_follows_probability(monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "x")
-    req = {"version": "v2", "system": decide.SYSTEM_V2, "user": "u", "schema": decide.SCHEMA_V2,
-           "parse": decide.DecisionV2, "jev_state": {}, "jev_instructions": "", "jev_criteria": {}}
+    req = {"version": "v1", "system": "s", "user": "u", "schema": decide.SCHEMA, "parse": decide.Decision}
 
     def fake(cfg, r, timeout):
-        d = r["parse"].model_validate_json(json.dumps(
-            {"reasoning": "r", "p_lower": 0.7, "p_lag_market": 0.4, "decision": "HOLD"}))
+        d = r["parse"].model_validate_json(json.dumps({"reasoning": "r", "p_sell": 0.7, "decision": "HOLD"}))
         return decide._norm(d), "m", "{}"
 
     monkeypatch.setitem(decide.PROVIDERS, "anthropic", fake)
-    row = decide.ask_one("opus_v2", decide.DEFAULT_MODELS["opus_v2"], req)
+    row = decide.ask_one("opus", decide.DEFAULT_MODELS["opus"], req)
     # A model that contradicts its own probability gets the call implied by the probability.
-    assert row["decision"] == "SELL" and row["p_sell"] == 0.7 and row["p_lag_market"] == 0.4
+    assert row["decision"] == "SELL" and row["p_sell"] == 0.7
 
 
 def test_alert_email_shows_model_calls(monkeypatch):

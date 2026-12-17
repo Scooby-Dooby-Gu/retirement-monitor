@@ -57,16 +57,13 @@ def _ctx():
 
 
 def test_decision_prompts_get_the_trend_brief_and_a_new_version(monkeypatch):
-    monkeypatch.setattr(decide, "_build_request", lambda c, v: {
-        "version": v, "system": "SYS", "user": "U", "jev_state": "SYS\n\nU" if v == "v1" else {"price_now": 1}})
-    plain = decide.build_request(_ctx(), "v1")
-    assert plain["system"] == "SYS" and plain["version"] == "v1"
-    r1 = decide.build_request(_ctx(), "v1", brief=True)
-    assert r1["version"] == f"v1+{playbook.BRIEF_VERSION}" and r1["base_version"] == "v1"
+    monkeypatch.setattr(decide, "render_prompt", lambda c: "U")
+    plain = decide.build_request(_ctx())
+    assert plain["system"] == decide.SYSTEM and plain["version"] == "v1"
+    r1 = decide.build_request(_ctx(), brief=True)
+    assert r1["version"] == f"v1+{playbook.BRIEF_VERSION}"
     assert playbook.TRENDS in r1["system"] and playbook.SIZING not in r1["system"]
     assert playbook.TRENDS in r1["jev_state"]
-    r2 = decide.build_request(_ctx(), "v2", brief=True)
-    assert r2["jev_state"]["research_brief"] == playbook.for_decisions()
 
 
 def test_agent_brief_parts():

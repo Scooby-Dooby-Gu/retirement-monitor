@@ -74,11 +74,10 @@ alerts, no news) and count a repeat SELL of a stock already sold as no trade.
   the models may already know what happened next, so only `live` decisions are a clean test.
 - `decisions.enabled: true` in `config.yaml` asks the models automatically after each live alert
   (logged only; the email is unchanged).
-- Prompt versions: `opus`/`jev` use prompt v1 (live). `opus_v2`/`jev_v2` add base rates (how each stock did
-  20 days after past big moves), the market backdrop, all headlines, neutral framing, and a second probability
-  (lags the S&P 500). Compare them on a bigger test set without touching the real log:
-  `retire evalset` (every past big move -> data/eval.db), then
-  `retire --db data/eval.db decide --models opus jev opus_v2 jev_v2` and `retire --db data/eval.db backtest`.
+- Compare models on a bigger test set without touching the real log: `retire evalset` (every past big
+  move -> data/eval.db), then `retire --db data/eval.db decide --models opus jev astra` and
+  `retire --db data/eval.db backtest`. (A v2 prompt with base rates and a second probability was tried on
+  2026-12-10, did worse, and was removed.)
 - Backtest scores every call two ways: any loss (stock lower) and versus the S&P 500 (stock lagged SPY),
   next to three baselines: always HOLD, always SELL, and "sell drops" (sell after a fall, hold after a jump).
 - Backtest: alert before 4pm ET = sold at that day's close, later = next day's open. "Value added" is dollars

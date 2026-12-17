@@ -21,8 +21,8 @@ def test_retired_profile_phrases():
 
 def test_prompts_use_config_profile():
     p = owners.profile()
-    for text in (decide.SYSTEM, decide.SYSTEM_V2, agent.SYSTEM_BASE):
+    for text in (decide.SYSTEM, agent.SYSTEM_BASE):
         assert owners.facts(p) in text
     assert owners.stage(p) in review.SYSTEM and owners.stage(p) in recap.SYSTEM
-    for text in (decide.SYSTEM, decide.SYSTEM_V2, agent.SYSTEM_BASE, review.SYSTEM, recap.SYSTEM, triage.SYSTEM):
+    for text in (decide.SYSTEM, agent.SYSTEM_BASE, review.SYSTEM, recap.SYSTEM, triage.SYSTEM):
         assert "{" not in text.split("REFERENCE")[0] and "Simon" not in text and "Valentina" not in text
