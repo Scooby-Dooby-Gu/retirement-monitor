@@ -48,7 +48,8 @@ def _open(headless: bool):
     kwargs = dict(user_data_dir=str(PROFILE_DIR), headless=headless, viewport={"width": 1280, "height": 900})
     try:  # real Chrome looks least like a bot; fall back to Playwright's Chromium
         ctx = pw.chromium.launch_persistent_context(channel="chrome", **kwargs)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001  (Chrome not installed, or a Playwright/Chrome version mismatch)
+        log.info("Chrome didn't start (%s); using Playwright's Chromium", str(exc)[:200])
         ctx = pw.chromium.launch_persistent_context(**kwargs)
     return pw, ctx
 
@@ -63,7 +64,8 @@ def login(channel_id: str, wait_minutes: int = 10) -> bool:
               f"{wait_minutes} minutes and closes by itself once the channel loads.")
         try:
             page.wait_for_selector('li[id^="chat-messages-"]', timeout=wait_minutes * 60_000)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001  (timed out, or the window was closed)
+            log.warning("Discord sign-in not finished: %s", str(exc)[:200])
             return False
         page.wait_for_timeout(3000)  # let Discord save the session
         return True
@@ -96,8 +98,8 @@ def read_channels(channels: dict[str, str], headless: bool = True) -> dict[str, 
             for b in page.get_by_role("button", name="Show").all()[:20]:
                 try:
                     b.click(timeout=1000)
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001  (the button moved or vanished: the post stays hidden)
+                    log.debug("couldn't click Show on #%s: %s", name, str(exc)[:120])
             out[name] = page.evaluate(_READ_JS)
             # Image bytes, fetched with the signed-in session, so Opus can read posted lists.
             for m in out[name]:

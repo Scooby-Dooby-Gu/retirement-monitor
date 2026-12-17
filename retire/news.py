@@ -37,7 +37,7 @@ def google_news(ticker: str, name: str, days: int) -> list[Item]:
     for e in feed.entries:
         try:
             published = parsedate_to_datetime(e.published).astimezone(timezone.utc).isoformat()
-        except Exception:  # noqa: BLE001
+        except (AttributeError, TypeError, ValueError):   # no or unreadable date on this entry
             published = ""
         src = getattr(e, "source", {}).get("title", "Google News")
         items.append(Item("headline", e.title, src, published, e.link))
