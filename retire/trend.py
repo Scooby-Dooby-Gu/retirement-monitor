@@ -12,7 +12,7 @@ A. trend_blend  (Hurst, Ooi & Pedersen 2017 "A Century of Evidence on Trend-Foll
      - 1-, 3- and 12-month return above cash (time-series momentum, the sign of the excess return, as in MOP;
        Hurst et al. equal-weight the 1/3/12-month signals)
      - price above its 10-month simple moving average of month-end closes (Faber's timing rule; about the
-       200-day average the lead trader uses)
+       200-day average)
    Exposure = share of the four votes that are positive: 1, 0.75, 0.5, 0.25 or 0. A stock in a clear downtrend
    is cut in quarter steps over the months it stays down, and bought back the same way once it recovers.
    Votes with too little history are left out of the count.

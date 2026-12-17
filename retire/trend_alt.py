@@ -321,7 +321,7 @@ VARIANTS = {"market_regime_abs12": ("market_regime", {"regime_rule": "abs12"}),
             # The live rule without the alert gate: every holding checked at every close, so a market-wide fall
             # (which raises no abnormal-move alert) still sells. Brock, Lakonishok & LeBaron (1992) test this
             # kind of price-vs-moving-average rule; the band version (exit 2% below, back 2% above) is their
-            # standard filter against whipsaw. sma200 = the same with the 200-day average the lead trader watches.
+            # standard filter against whipsaw. sma200 = the same with the 200-day average.
             "sma50_daily": ("ma_daily", {"ma_days": 50, "ma_band": 0.0}),
             "sma50_daily_band": ("ma_daily", {"ma_days": 50, "ma_band": 0.02}),
             "sma200_daily": ("ma_daily", {"ma_days": 200, "ma_band": 0.0})}

@@ -68,8 +68,8 @@ def cmd_tick(settings, args) -> None:
     sched = settings.schedule
     _flush_outbox(settings)
 
-    # The lead trader's Discord: every leadwatch.every_minutes within leadwatch.hours, any day (config leadwatch).
-    try:  # retire/lead is private and not in the public repo; without it the tick skips the watcher
+    # The lead-trader watcher: every every_minutes within hours, any day (data/lead/watch.yaml).
+    try:
         from .lead import watch as leadwatch
     except ImportError:
         leadwatch = None
@@ -588,11 +588,11 @@ def cmd_install_schedule(settings, args) -> None:
 
 
 def cmd_lead(settings, args) -> None:
-    """The lead trader's book: watch his Discord, compare your accounts to his weights, track his baskets."""
+    """The lead trader's book: watch their Discord posts, compare your accounts to their weights, track baskets."""
     try:
         from .lead import book, context, perf, watch
     except ImportError:
-        print("the lead trader watcher not installed (retire/lead is not in this copy).")
+        print("Lead watcher not installed (retire/lead is not in this copy).")
         return
 
     if args.action == "login":
@@ -604,13 +604,14 @@ def cmd_lead(settings, args) -> None:
         b = book.load()
         prices = watch._prices(list(set(b["weights"]) | set(settings.tickers)))
         rows = book.book_deltas(settings, prices, b)
-        print(f"the lead trader's book as of {b['as_of']} (data/lead/book.yaml); shares rounded down. Arithmetic, not advice.")
+        name = watch.cfg(settings)["display_name"]
+        print(f"{name}'s book as of {b['as_of']} (data/lead/book.yaml); shares rounded down. Arithmetic, not advice.")
         for acct in settings.cash:
             print(f"\n{acct}")
             for r in sorted((r for r in rows if r["account"] == acct), key=lambda r: (r["delta"] is None, r["ticker"])):
                 d = f"{r['delta']:+d}" if r["delta"] is not None else r["why"]
                 w = "" if r["to"] is None else f"{r['to']:.2f}%"
-                print(f"  {r['ticker']:6} the lead trader {w:>7}  you {r['shares_now']:>5g} sh  target {r['target'] if r['target'] is not None else '':>5}  {d}")
+                print(f"  {r['ticker']:6} {name} {w:>7}  you {r['shares_now']:>5g} sh  target {r['target'] if r['target'] is not None else '':>5}  {d}")
     elif args.action == "perf":
         print(json.dumps(perf.basket_perf(args.basket), indent=2))
     elif args.action == "context":
@@ -769,14 +770,14 @@ def main(argv: list[str] | None = None) -> None:
     ln = sub.add_parser("learn", help="score past calls at 5 and 20 days and write Opus's lessons")
     ln.add_argument("--show", action="store_true", help="only print the scoreboard and lessons")
     ln.add_argument("--lessons", type=int, default=10)
-    for name in ("lead", "leadwatch"):   # leadwatch: the original name, kept so old notes still work
-        fw = sub.add_parser(name, help="the lead trader's book: Discord watcher, share deltas to his weights, basket performance")
-        fw.add_argument("action", choices=["check", "login", "delta", "perf", "context"], nargs="?", default="check",
-                        help="check = read his Discord now; login = sign in to Discord yourself; delta = your shares "
-                             "vs his weights; perf = basket performance; context = what Opus is told about him")
-        fw.add_argument("--dry-run", action="store_true", help="check: write the email to out/ instead of sending")
-        fw.add_argument("--seed", action="store_true", help="check: record current messages without emailing")
-        fw.add_argument("--basket", default="phase3", help="perf: which basket in data/lead/book.yaml")
+    fw = sub.add_parser("lead", help="the lead trader's book: Discord watcher, share deltas to their weights, "
+                                     "basket performance")
+    fw.add_argument("action", choices=["check", "login", "delta", "perf", "context"], nargs="?", default="check",
+                    help="check = read the channels now; login = sign in to Discord yourself; delta = your shares "
+                         "vs their weights; perf = basket performance; context = what the models are told about them")
+    fw.add_argument("--dry-run", action="store_true", help="check: write the email to out/ instead of sending")
+    fw.add_argument("--seed", action="store_true", help="check: record current messages without emailing")
+    fw.add_argument("--basket", default="phase3", help="perf: which basket in data/lead/book.yaml")
     i = sub.add_parser("install-schedule", help="write (and optionally load) the launchd job")
     i.add_argument("--load", action="store_true")
 
@@ -794,4 +795,4 @@ def main(argv: list[str] | None = None) -> None:
      "bench": cmd_bench, "install-schedule": cmd_install_schedule, "prices": cmd_prices, "risk": cmd_risk,
      "decide": cmd_decide, "backtest": cmd_backtest, "evalset": cmd_evalset, "usage": cmd_usage, "llm-log": cmd_llm_log, "plans": cmd_plans, "trades": cmd_trades,
      "escalate": cmd_escalate, "weekly": cmd_weekly, "learn": cmd_learn, "regime": cmd_regime,
-     "lead": cmd_lead, "leadwatch": cmd_lead, "papers": cmd_papers}[args.cmd](settings, args)
+     "lead": cmd_lead, "papers": cmd_papers}[args.cmd](settings, args)

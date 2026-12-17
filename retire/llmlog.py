@@ -62,7 +62,7 @@ CREATE TABLE IF NOT EXISTS llm_calls (
     created_at       TEXT NOT NULL,       -- UTC, when the call started
     run_id           TEXT,                -- one CLI invocation, e.g. decide-20261212T013300-ab12
     command          TEXT,                -- the command line that made the call
-    db               TEXT,                -- the alert database in use (retire.db, eval_alt.db, ...)
+    db               TEXT,                -- the alert database in use (retire.db, eval.db, ...)
     purpose          TEXT,                -- triage | decision | agent | lesson | leadwatch | review | recap | bench
     caller           TEXT,                -- module.function that made the call
     mode             TEXT,                -- decisions: live | backfill

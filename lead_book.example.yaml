@@ -1,0 +1,21 @@
+# EXAMPLE with made-up tickers and weights. Copy to data/lead/book.yaml (git-ignored) and fill in with the
+# lead trader's equity book: their stated weights (% of their NAV), as of the date below. Edit by hand after
+# their portfolio updates. Used by `retire lead delta` and the Discord watcher.
+as_of: 2026-01-01
+
+baskets:
+  phase3:                         # a named basket, equal weight
+    weight: 9.0
+    entry: 2026-03-24             # first day in the book, for `retire lead perf`
+    names: [CCC, DDD, EEE]
+
+# Single-name weights on top of the baskets (negative = short).
+names:
+  AAA: 5
+  BBB: -3
+
+# Not mirrored: futures, FX, options.
+not_mirrored: [ZZZH7]
+
+# Can't be bought in your accounts; their weight stays in cash.
+restricted: [FFF]

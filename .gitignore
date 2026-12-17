@@ -13,8 +13,5 @@ launchd/
 
 .playwright-mcp/
 
-# private: the the lead trader Discord watcher and its data stay on this Mac
-retire/lead/
-retire/templates/leadwatch.html
-tests/test_lead.py
-lead_book.example.yaml
+# the lead-trader watcher's config, posts and book stay on this Mac (data/lead/, .env)
+*.jsonl

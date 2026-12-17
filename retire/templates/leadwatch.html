@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% macro w(x) %}{{ '—' if x is none else ('%.1f%%' % x) }}{% endmacro %}
+{% macro moves_table(rows) %}
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="font-size:13px;border-collapse:collapse;">
+<tr style="color:#6b6760;text-align:left;">
+  <th style="padding:6px 4px;border-bottom:1px solid #e4e0d8;">Ticker</th>
+  <th style="padding:6px 4px;border-bottom:1px solid #e4e0d8;">Account</th>
+  <th style="padding:6px 4px;border-bottom:1px solid #e4e0d8;">{{ name }}</th>
+  <th style="padding:6px 4px;border-bottom:1px solid #e4e0d8;text-align:right;">You now</th>
+  <th style="padding:6px 4px;border-bottom:1px solid #e4e0d8;text-align:right;">At {{ name }}'s weight</th>
+  <th style="padding:6px 4px;border-bottom:1px solid #e4e0d8;text-align:right;">Delta</th>
+</tr>
+{% for r in rows %}
+<tr>
+  <td style="padding:6px 4px;border-bottom:1px solid #f1eee8;font-weight:600;">{{ r.ticker }}</td>
+  <td style="padding:6px 4px;border-bottom:1px solid #f1eee8;">{{ r.account | capitalize }}</td>
+  <td style="padding:6px 4px;border-bottom:1px solid #f1eee8;">{{ r.action }} {{ w(r['from']) }} → {{ w(r.to) }}</td>
+  <td style="padding:6px 4px;border-bottom:1px solid #f1eee8;text-align:right;">{{ '%g' % r.shares_now }} sh ({{ w(r.weight_now) }})</td>
+  <td style="padding:6px 4px;border-bottom:1px solid #f1eee8;text-align:right;">{{ (r.target ~ ' sh') if r.target is not none else '' }}</td>
+  <td style="padding:6px 4px;border-bottom:1px solid #f1eee8;text-align:right;font-weight:650;color:{{ '#1a7f37' if (r.delta or 0) > 0 else ('#cf222e' if (r.delta or 0) < 0 else '#1f2328') }};">
+    {% if r.delta is not none %}{{ '%+d' % r.delta }} sh{% else %}<span style="font-weight:400;color:#8a857c;">{{ r.why }}</span>{% endif %}
+  </td>
+</tr>
+{% endfor %}
+</table>
+{% endmacro %}
+{% block kicker %}{{ name }}'s Discord · {{ when }}{% endblock %}
+{% block title %}{% if ex and ex.summary %}{{ ex.summary }}{% else %}New post from {{ name }}{% endif %}{% endblock %}
+{% block body %}
+{% if ex and ex.category %}
+<tr><td style="padding:12px 24px 0 24px;font-size:13px;color:#6b6760;"><b>Why you got this:</b> {{ {'trade': 'a trade', 'view_change': 'a change in his view', 'chatter': 'chatter (you asked for all posts)'}.get(ex.category, ex.category) }}. {{ ex.category_reason }}</td></tr>
+{% if ex.view_changes %}
+<tr><td style="padding:8px 24px 0 24px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="font-size:13px;border-collapse:collapse;">
+<tr style="color:#6b6760;text-align:left;"><th style="padding:6px 4px;border-bottom:1px solid #e4e0d8;">On</th><th style="padding:6px 4px;border-bottom:1px solid #e4e0d8;">Before</th><th style="padding:6px 4px;border-bottom:1px solid #e4e0d8;">Now</th></tr>
+{% for v in ex.view_changes %}<tr><td style="padding:6px 4px;border-bottom:1px solid #f1eee8;font-weight:600;">{{ v.subject }}</td><td style="padding:6px 4px;border-bottom:1px solid #f1eee8;color:#6b6760;">{{ v.before }}</td><td style="padding:6px 4px;border-bottom:1px solid #f1eee8;">{{ v.now }}</td></tr>{% endfor %}
+</table></td></tr>
+{% endif %}
+{% endif %}
+{% if rows %}
+<tr><td style="padding:12px 24px 4px 24px;font-size:15px;font-weight:650;">Delta to {{ name }}'s new weights</td></tr>
+<tr><td style="padding:0 24px 8px 24px;">{{ moves_table(rows) }}
+<p style="margin:8px 0 0 0;font-size:12px;color:#8a857c;">Weights as {{ name }} stated them{% if ex and ex.weights_from %}, taken from {{ ex.weights_from }}{% endif %}; share counts are code arithmetic on each account's value at the latest delayed price (rounded down). Check the post before acting.</p>
+</td></tr>
+{% elif ex %}
+<tr><td style="padding:12px 24px 4px 24px;font-size:14px;color:#6b6760;">{% if ex.is_portfolio_change %}A change, but no weights were given, so no share deltas.{% else %}Commentary, no portfolio change.{% endif %}</td></tr>
+{% else %}
+<tr><td style="padding:12px 24px 4px 24px;font-size:14px;color:#6b6760;">Opus didn't read this one (not set up, over budget, or failed), so here are the posts as written.</td></tr>
+{% endif %}
+
+<tr><td style="padding:12px 24px 4px 24px;font-size:15px;font-weight:650;">The post{{ 's' if msgs|length > 1 }}</td></tr>
+{% for m in msgs %}
+<tr><td style="padding:6px 24px;">
+  <div style="font-size:12px;color:#6b6760;">#{{ m.channel }} · {{ m.author }} · {{ to_et(m.time) }}</div>
+  {% if m.text %}<div style="font-size:15px;line-height:1.5;white-space:pre-wrap;margin-top:4px;">{{ m.text }}</div>{% endif %}
+  {% for u in m.imgs %}<div style="margin-top:6px;"><a href="{{ u }}"><img src="{{ u }}" style="max-width:100%;border-radius:6px;border:1px solid #e4e0d8;" alt="image posted by {{ name }}"></a></div>{% endfor %}
+</td></tr>
+{% endfor %}
+
+{% if full_rows %}
+<tr><td style="padding:16px 24px 4px 24px;font-size:15px;font-weight:650;">Full list, delta for every line</td></tr>
+<tr><td style="padding:0 24px 8px 24px;">{{ moves_table(full_rows) }}</td></tr>
+{% endif %}
+{% endblock %}
