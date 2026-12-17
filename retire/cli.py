@@ -486,6 +486,7 @@ def cmd_lead(settings, args) -> None:
     """The lead trader's book: watch their Discord posts, compare your accounts to their weights, track baskets."""
     try:
         from .lead import book, context, perf, watch
+        from .lead import cfg as lead_cfg
     except ImportError:
         print("Lead watcher not installed (retire/lead is not in this copy).")
         return
@@ -499,7 +500,7 @@ def cmd_lead(settings, args) -> None:
         b = book.load()
         prices = market.latest_prices(list(set(b["weights"]) | set(settings.tickers)))
         rows = book.book_deltas(settings, prices, b)
-        name = watch.cfg(settings)["display_name"]
+        name = lead_cfg(settings)["display_name"]
         print(f"{name}'s book as of {b['as_of']} (data/lead/book.yaml); shares rounded down. Arithmetic, not advice.")
         for acct in settings.cash:
             print(f"\n{acct}")

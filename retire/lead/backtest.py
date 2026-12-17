@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 from itertools import groupby
 
 from ..config import load_settings
-from . import LEAD_DIR, context
+from . import LEAD_DIR, cfg, context, parse, readers
 from . import watch
 
 OUT_DIR = LEAD_DIR / "backtest"
@@ -37,7 +37,7 @@ def slot(settings, iso: str) -> datetime:
 def batches(settings, since: str, until: str | None = None) -> list[dict]:
     end = datetime.fromisoformat(until).replace(tzinfo=timezone.utc) if until else datetime.now(timezone.utc)
     posts = [p for p in context.recent_posts(end, days=400) if p["time"][:10] >= since]
-    name = watch.cfg(settings)["display_name"]
+    name = cfg(settings)["display_name"]
     out = []
     for at, grp in groupby(posts, key=lambda p: slot(settings, p["time"])):
         msgs = [{"id": p["id"], "time": p["time"], "channel": p["channel"], "author": name,
@@ -67,14 +67,14 @@ def main(argv=None) -> None:
     def one(b):
         now = datetime.fromisoformat(b["slot"]).astimezone(timezone.utc)
         if a.gemma_trades:
-            if not watch.looks_like_trade(b["msgs"], watch.cfg(settings)["list_channels"]):
+            if not parse.looks_like_trade(b["msgs"], cfg(settings)["list_channels"]):
                 return {**b, "verdict": "not_trade_rule"}
-            return {**b, "verdict": "trade", "gemma": watch.extract_gemma(settings, b["msgs"])}
+            return {**b, "verdict": "trade", "gemma": readers.extract_gemma(settings, b["msgs"])}
         if a.classifier == "jev":
-            j = watch.classify_jev(settings, b["msgs"], now=now, notes=False, history_days=a.history_days,
+            j = readers.classify_jev(settings, b["msgs"], now=now, notes=False, history_days=a.history_days,
                                    purpose="leadwatch_backtest")
-            return {**b, "jev": j, "verdict": watch.jev_verdict(j, {"chatter_threshold": 0.5})}
-        ex = watch.extract(settings, b["msgs"], now=now, notes=False, budget=False, purpose="leadwatch_backtest")
+            return {**b, "jev": j, "verdict": readers.jev_verdict(j, {"chatter_threshold": 0.5})}
+        ex = readers.extract(settings, b["msgs"], now=now, notes=False, budget=False, purpose="leadwatch_backtest")
         return {**b, "ex": ex, "verdict": watch.worth_email(ex, {})}
 
     # month by month in order, so the cached history of earlier months is reused

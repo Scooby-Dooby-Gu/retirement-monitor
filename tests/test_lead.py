@@ -2,7 +2,8 @@
 import pytest
 
 from retire import config, db, notify
-from retire.lead import book, context
+from retire import lead
+from retire.lead import book, context, parse, readers
 from retire.lead import watch as leadwatch
 
 
@@ -12,7 +13,7 @@ WATCH = {"display_name": "Lead", "authors": ["Lead"], "history_authors": ["Old A
 @pytest.fixture(autouse=True)
 def no_local_watch_yaml(monkeypatch):
     """Tests never read this Mac's data/lead/watch.yaml."""
-    monkeypatch.setattr(leadwatch, "watch_yaml", lambda: dict(WATCH))
+    monkeypatch.setattr(lead, "watch_yaml", lambda: dict(WATCH))
     monkeypatch.setattr(context, "watch_yaml", lambda: dict(WATCH))
 
 
@@ -27,7 +28,7 @@ def tmpdb(tmp_path, monkeypatch):
     monkeypatch.setattr(context, "TRADE_LOG", tmp_path / "no_log.csv")
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)   # never call Jev for real from tests
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    monkeypatch.setattr(leadwatch, "extract_gemma", lambda settings, msgs: None)   # no local model in tests
+    monkeypatch.setattr(readers, "extract_gemma", lambda settings, msgs: None)   # no local model in tests
     monkeypatch.setattr(leadwatch, "SUPPRESSED_LOG", tmp_path / "suppressed.jsonl")
     monkeypatch.setenv("EMAIL_MODE", "file")                                         # never send real email
     return tmp_path
@@ -90,6 +91,8 @@ def test_due_slot_window_and_step():
     assert leadwatch.due_slot(s, datetime(2026, 12, 12, 9, 37, tzinfo=tz)) == "2026-12-12T09:30"
     assert leadwatch.due_slot(s, datetime(2026, 12, 12, 23, 0, tzinfo=tz)) is None
     assert leadwatch.due_slot(_settings(enabled=False), datetime(2026, 12, 12, 9, 37, tzinfo=tz)) is None
+    # every_minutes has a default (a comment once swallowed it, so a watch.yaml without it crashed every tick)
+    assert lead.cfg(_settings())["every_minutes"] == 15
 
 
 def test_context_puts_newest_actions_first_with_ages(tmpdb, tmp_path, monkeypatch):
@@ -124,7 +127,7 @@ def test_chatter_is_logged_not_emailed(tmpdb, monkeypatch):
     leadwatch.run(s)  # seed
     chatter = {"category": "chatter", "category_reason": "A greeting.", "view_changes": [], "is_portfolio_change": False,
                "summary": "Says good morning.", "full_list": False, "moves": []}
-    monkeypatch.setattr(leadwatch, "extract", lambda settings, msgs: chatter)
+    monkeypatch.setattr(readers, "extract", lambda settings, msgs: chatter)
     pages["chat"].append(_msg(2, "Lead", "Good morning"))
     out = leadwatch.run(s)
     assert out["category"] == "chatter" and out["emailed"].startswith("suppressed")
@@ -136,7 +139,7 @@ def test_chatter_is_logged_not_emailed(tmpdb, monkeypatch):
     # a view change goes out, with the reason in the email
     view = dict(chatter, category="view_change", category_reason="Turns bullish.",
                 view_changes=[{"subject": "S&P 500", "before": "cautious (Dec 1)", "now": "out of the storm"}])
-    monkeypatch.setattr(leadwatch, "extract", lambda settings, msgs: view)
+    monkeypatch.setattr(readers, "extract", lambda settings, msgs: view)
     pages["chat"].append(_msg(3, "Lead", "Might be out of the storm"))
     out = leadwatch.run(s, dry_run=True)
     html = next(tmpdb.glob("*leadwatch.html")).read_text()
@@ -174,13 +177,13 @@ def test_jev_route_suppresses_chatter_and_sends_trades_to_opus(tmpdb, monkeypatc
     monkeypatch.setattr(leadwatch.market, "latest_prices", lambda t: {"AAA": 100.0})
     leadwatch.run(s)  # seed
     calls, jev_calls = [], []
-    monkeypatch.setattr(leadwatch, "extract", lambda settings, msgs: 1 / 0)   # Opus isn't used on this route
-    monkeypatch.setattr(leadwatch, "extract_gemma", lambda settings, msgs: calls.append(1) or {
+    monkeypatch.setattr(readers, "extract", lambda settings, msgs: 1 / 0)   # Opus isn't used on this route
+    monkeypatch.setattr(readers, "extract_gemma", lambda settings, msgs: calls.append(1) or {
         "summary": "Bought AAA.", "full_list": False, "is_portfolio_change": True, "read_by": "gemma",
         "moves": [{"ticker": "AAA", "action": "buy", "instrument": "stock", "weight_from_pct": 0,
                    "weight_to_pct": 5, "note": ""}]})
     jev = {"category": "chatter", "probabilities": {"trade": 0.05, "view_change": 0.15, "chatter": 0.8}}
-    monkeypatch.setattr(leadwatch, "classify_jev", lambda settings, msgs: jev_calls.append(1) or jev)
+    monkeypatch.setattr(readers, "classify_jev", lambda settings, msgs: jev_calls.append(1) or jev)
     pages["chat"].append(_msg(2, "Lead", "lol"))
     out = leadwatch.run(s)
     assert out["category"] == "chatter" and "chatter 80%" in out["emailed"] and calls == []
@@ -191,13 +194,13 @@ def test_jev_route_suppresses_chatter_and_sends_trades_to_opus(tmpdb, monkeypatc
     html = next(tmpdb.glob("*leadwatch.html")).read_text()
     assert "Python rule" in html and "AAA" in html and " sh" in html
     # Jev down: email anyway
-    monkeypatch.setattr(leadwatch, "classify_jev", lambda settings, msgs: None)
+    monkeypatch.setattr(readers, "classify_jev", lambda settings, msgs: None)
     pages["chat"].append(_msg(4, "Lead", "hmm"))
     assert leadwatch.run(s, dry_run=True)["category"] == "unread"
 
 
 def test_trade_rule_on_trade_wording():
-    t = lambda text, ch="chat": leadwatch.looks_like_trade([{"channel": ch, "text": text}], ["portfolio"])
+    t = lambda text, ch="chat": parse.looks_like_trade([{"channel": ch, "text": text}], ["portfolio"])
     assert t("Raised GGG to 8% weight") and t("Paid 1.2 for the 4100/4150 call spread")
     assert t("Stop at entry on the bbb short") and t("Risked 15 bps on the 4200/4210 call @ 3.1")
     assert t("New list", "portfolio")
@@ -206,9 +209,9 @@ def test_trade_rule_on_trade_wording():
 
 def test_jev_verdict_threshold():
     j = {"probabilities": {"trade": 0.1, "view_change": 0.45, "chatter": 0.45}}
-    assert leadwatch.jev_verdict(j, {"chatter_threshold": 0.5}) == "view_change"
-    assert leadwatch.jev_verdict(j, {"chatter_threshold": 0.4}) == "chatter"
-    assert leadwatch.jev_verdict(None, {}) == "unread"
+    assert readers.jev_verdict(j, {"chatter_threshold": 0.5}) == "view_change"
+    assert readers.jev_verdict(j, {"chatter_threshold": 0.4}) == "chatter"
+    assert readers.jev_verdict(None, {}) == "unread"
 
 
 @pytest.mark.parametrize("text,ticker,action,want", [
@@ -222,20 +225,20 @@ def test_jev_verdict_threshold():
     ("may put on RRR", "RRR", "buy", None),
 ])
 def test_weight_comes_from_the_text(text, ticker, action, want):
-    assert leadwatch.stated_weight(text, ticker, action) == want
+    assert parse.stated_weight(text, ticker, action) == want
 
 
 def test_model_weights_are_replaced_and_invented_tickers_dropped(tmpdb):
     ex = {"summary": "", "full_list": False, "moves": [
         {"ticker": "LLL", "action": "add", "instrument": "stock", "weight_from_pct": 2, "weight_to_pct": 4, "note": ""},
         {"ticker": "SSS", "action": "short", "instrument": "stock", "weight_from_pct": 0, "weight_to_pct": -25, "note": ""}]}
-    out = leadwatch.apply_stated_weights([{"channel": "chat", "text": "Bought LLL 2% @120"}], ex)
+    out = parse.apply_stated_weights([{"channel": "chat", "text": "Bought LLL 2% @120"}], ex)
     assert [(m["ticker"], m["weight_to_pct"]) for m in out["moves"]] == [("LLL", 2.0)]
 
 
 def test_port_update_list_is_read_by_code(tmpdb):
     txt = "New list\n\nZZZH7 (notional = 100%)\n\nBasket 9%\nAAA 7%\nFFF 1%\nTTT 4%\n\nQQQ 11/20 500c 0.4%"
-    moves = {m["ticker"]: m for m in leadwatch.list_moves(txt)}
+    moves = {m["ticker"]: m for m in parse.list_moves(txt)}
     assert moves["AAA"]["action"] == "add" and moves["AAA"]["weight_to_pct"] == 7     # book has AAA 5
     assert moves["TTT"]["action"] == "buy" and moves["BBB"]["action"] == "cover"       # BBB -10 not listed
     assert "ZZZH7" not in moves and "QQQ" not in moves
@@ -244,7 +247,7 @@ def test_port_update_list_is_read_by_code(tmpdb):
 def test_new_short_is_labelled_short(tmpdb):
     ex = {"moves": [{"ticker": "BBB", "action": "trim", "instrument": "etf", "weight_from_pct": -10,
                      "weight_to_pct": -5, "note": ""}]}
-    out = leadwatch.apply_stated_weights([{"channel": "t", "text": "Selling BBB short here @ 40.10 -5% weight"}], ex)
+    out = parse.apply_stated_weights([{"channel": "t", "text": "Selling BBB short here @ 40.10 -5% weight"}], ex)
     assert (out["moves"][0]["action"], out["moves"][0]["weight_to_pct"]) == ("short", -5.0)
 
 
@@ -272,7 +275,7 @@ def test_jev_state_and_classify_build_the_state_for_real(tmpdb, monkeypatch):
     monkeypatch.setattr(context, "HISTORY", tmpdb / "no_history.json")
     s = _settings(classifier="jev")
     msgs = [dict(_msg(1, "Lead", "Trimmed AAA"), channel="chat"), dict(_msg(2, "Lead", "lol"), channel="chat")]
-    state = leadwatch.jev_state(s, msgs, notes=False)
+    state = readers.jev_state(s, msgs, notes=False)
     assert "NEW POSTS to sort:" in state and "Trimmed AAA" in state and "lol" in state
     assert state.index("NEW POSTS") < state.index("Trimmed AAA") < state.index("lol")
     sent = {}
@@ -284,5 +287,5 @@ def test_jev_state_and_classify_build_the_state_for_real(tmpdb, monkeypatch):
 
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     monkeypatch.setattr(httpx, "post", lambda url, json, **kw: sent.update(json) or Resp())
-    leadwatch.classify_jev(s, msgs, notes=False)
+    readers.classify_jev(s, msgs, notes=False)
     assert "Trimmed AAA" in sent["state"]
