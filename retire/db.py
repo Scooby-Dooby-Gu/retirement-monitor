@@ -189,6 +189,7 @@ def record_run(conn, kind: str, slot: str, status: str, detail: str = "") -> Non
 
 
 def run_done(conn, kind: str, slot: str) -> bool:
+    """True once any attempt at this slot finished (ok or market_closed; see scheduler.RunStatus)."""
     row = conn.execute(
         "SELECT 1 FROM runs WHERE kind = ? AND slot = ? AND status IN ('ok', 'market_closed')", (kind, slot)
     ).fetchone()

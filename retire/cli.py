@@ -7,8 +7,7 @@ import logging
 import plistlib
 import subprocess
 import sys
-import traceback
-from datetime import datetime, time, timedelta
+from datetime import datetime
 from pathlib import Path
 
 from . import db, fmt, jobs, market, notify, portfolio
@@ -63,106 +62,9 @@ def cmd_recap(settings, args) -> None:
 
 
 def cmd_tick(settings, args) -> None:
-    """Called every 15 minutes by launchd. Runs whatever is due; catches up after the Mac wakes from sleep."""
-    now = datetime.now(settings.tz)
-    sched = settings.schedule
-    _flush_outbox(settings)
-
-    # The lead-trader watcher: every every_minutes within hours, any day (data/lead/watch.yaml).
-    try:
-        from .lead import watch as leadwatch
-    except ImportError:
-        leadwatch = None
-    fw_slot = leadwatch.due_slot(settings, now) if leadwatch else None
-    if fw_slot:
-        with db.connect() as conn:
-            fw_done = db.run_done(conn, "leadwatch", fw_slot)
-        if not fw_done:
-            _guarded(settings, "leadwatch", [fw_slot], lambda: leadwatch.run(settings))
-
-    if now.weekday() < 5:
-        due = []
-        for hhmm in sched["check_times"]:
-            slot_time = datetime.combine(now.date(), time.fromisoformat(hhmm), settings.tz)
-            slot = f"{now:%Y-%m-%d}T{hhmm}"
-            with db.connect() as conn:
-                done = db.run_done(conn, "check", slot)
-            if not done and slot_time <= now <= slot_time + timedelta(hours=4):
-                due.append(slot)
-        if due:
-            _guarded(settings, "check", due, lambda: jobs.run_check(settings))
-
-        # Learning loop: once a trading day, after the last check.
-        learn_at = time.fromisoformat((settings.raw.get("learning") or {}).get("time", "16:45"))
-        slot = f"{now:%Y-%m-%d}"
-        with db.connect() as conn:
-            learn_done = db.run_done(conn, "learn", slot)
-        if (settings.raw.get("learning") or {}).get("enabled", True) and not learn_done and now.time() >= learn_at:
-            _guarded(settings, "learn", [slot], lambda: jobs.run_learn(settings))
-
-        # Trend signals (retire/regime.py): buy-back emails daily, market regime once a month. After the close.
-        from . import regime
-        rc = regime.cfg(settings)
-        with db.connect() as conn:
-            trend_done = db.run_done(conn, "trend", slot)
-        if rc["enabled"] and not trend_done and now.time() >= time.fromisoformat(rc["time"]):
-            _guarded(settings, "trend", [slot], lambda: regime.run(settings))
-
-    # Weekly risk review: on the configured day and time, or the first tick after it in the same week.
-    wk = settings.raw.get("weekly_review") or {}
-    if wk.get("enabled", True):
-        day = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"].index(wk.get("day", "fri")[:3].lower())
-        at = time.fromisoformat(wk.get("time", "17:00"))
-        iso = now.isocalendar()
-        slot = f"{iso.year}-W{iso.week:02d}"
-        with db.connect() as conn:
-            wk_done = db.run_done(conn, "weekly", slot)
-        if not wk_done and (now.weekday() > day or (now.weekday() == day and now.time() >= at)):
-            _guarded(settings, "weekly", [slot], lambda: jobs.run_weekly(settings))
-
-    y, m = jobs.previous_month(now.date())
-    recap_slot = f"{y}-{m:02d}"
-    recap_at = time.fromisoformat(sched["recap_time"])
-    with db.connect() as conn:
-        recap_done = db.run_done(conn, "recap", recap_slot)
-    if not recap_done and now.day >= sched["recap_day"] and now.time() >= recap_at:
-        _guarded(settings, "recap", [recap_slot], lambda: jobs.run_recap(settings, y, m))
-
-
-def _flush_outbox(settings) -> None:
-    """Resend emails that failed earlier. Runs on every tick, outside the check/recap windows."""
-    try:
-        result = notify.flush_outbox()
-    except Exception:  # noqa: BLE001
-        log.exception("outbox flush failed")
-        return
-    if result["sent"] or result["gave_up"]:
-        log.info("outbox: %s", result)
-    if result["gave_up"]:
-        jobs.send_failure(settings, "outbox", "Gave up resending after 7 days:\n" + "\n".join(result["gave_up"]))
-
-
-def _guarded(settings, kind: str, slots: list[str], fn) -> None:
-    try:
-        summary = fn()
-        status = summary.get("status", "ok")
-        detail = json.dumps({k: v for k, v in summary.items() if k != "moves"}, default=str)
-        log.info("%s %s -> %s", kind, slots, detail)
-        problems = list(summary.get("errors", []))
-        problems += [f"{a['ticker']}: {a['result']}" for a in summary.get("alerts", [])
-                     if str(a.get("result", "")).startswith("queued")]
-        if str(summary.get("result", "")).startswith("queued"):
-            problems.append(f"recap: {summary['result']}")
-        if problems:
-            jobs.send_failure(settings, kind, "Some emails or tickers had problems (queued emails are retried "
-                              "every 15 minutes):\n" + "\n".join(problems))
-    except Exception:  # noqa: BLE001
-        status, detail = "error", traceback.format_exc()
-        log.error("%s failed:\n%s", kind, detail)
-        jobs.send_failure(settings, kind, detail)
-    with db.connect() as conn:
-        for slot in slots:
-            db.record_run(conn, kind, slot, status, detail[:4000])
+    """Called every 15 minutes by launchd. Runs whatever is due (retire/scheduler.py)."""
+    from . import scheduler
+    scheduler.tick(settings)
 
 
 def cmd_test_email(settings, args) -> None:
