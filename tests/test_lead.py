@@ -73,7 +73,7 @@ def test_first_run_seeds_then_alerts_on_new_lead_posts(tmpdb, monkeypatch):
     s = _settings()
     pages = {"chat": [_msg(1, "Lead", "old post")]}
     monkeypatch.setattr(leadwatch, "read_channels", lambda settings: pages)
-    monkeypatch.setattr(leadwatch, "_prices", lambda t: {"AAA": 100.0})
+    monkeypatch.setattr(leadwatch.market, "latest_prices", lambda t: {"AAA": 100.0})
     first = leadwatch.run(s, dry_run=True)
     assert first["from_lead"] == 0 and first["emailed"] is None
     pages["chat"] = [_msg(1, "Lead", "old post"), _msg(2, None, "Adding AAA"), _msg(3, "Bob", "nice")]
@@ -120,7 +120,7 @@ def test_chatter_is_logged_not_emailed(tmpdb, monkeypatch):
     monkeypatch.setattr(leadwatch, "SUPPRESSED_LOG", tmpdb / "suppressed.jsonl")
     pages = {"chat": [_msg(1, "Lead", "old post")]}
     monkeypatch.setattr(leadwatch, "read_channels", lambda settings: pages)
-    monkeypatch.setattr(leadwatch, "_prices", lambda t: {})
+    monkeypatch.setattr(leadwatch.market, "latest_prices", lambda t: {})
     leadwatch.run(s)  # seed
     chatter = {"category": "chatter", "category_reason": "A greeting.", "view_changes": [], "is_portfolio_change": False,
                "summary": "Says good morning.", "full_list": False, "moves": []}
@@ -171,7 +171,7 @@ def test_jev_route_suppresses_chatter_and_sends_trades_to_opus(tmpdb, monkeypatc
     monkeypatch.setattr(leadwatch, "SUPPRESSED_LOG", tmpdb / "suppressed.jsonl")
     pages = {"chat": [_msg(1, "Lead", "old post")]}
     monkeypatch.setattr(leadwatch, "read_channels", lambda settings: pages)
-    monkeypatch.setattr(leadwatch, "_prices", lambda t: {"AAA": 100.0})
+    monkeypatch.setattr(leadwatch.market, "latest_prices", lambda t: {"AAA": 100.0})
     leadwatch.run(s)  # seed
     calls, jev_calls = [], []
     monkeypatch.setattr(leadwatch, "extract", lambda settings, msgs: 1 / 0)   # Opus isn't used on this route

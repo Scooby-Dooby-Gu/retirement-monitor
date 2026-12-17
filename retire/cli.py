@@ -602,7 +602,7 @@ def cmd_lead(settings, args) -> None:
         print(json.dumps(watch.run(settings, dry_run=args.dry_run, seed=args.seed), indent=2, default=str))
     elif args.action == "delta":
         b = book.load()
-        prices = watch._prices(list(set(b["weights"]) | set(settings.tickers)))
+        prices = market.latest_prices(list(set(b["weights"]) | set(settings.tickers)))
         rows = book.book_deltas(settings, prices, b)
         name = watch.cfg(settings)["display_name"]
         print(f"{name}'s book as of {b['as_of']} (data/lead/book.yaml); shares rounded down. Arithmetic, not advice.")

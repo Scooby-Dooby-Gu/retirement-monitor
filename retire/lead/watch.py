@@ -30,7 +30,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from .. import db, llmlog, notify, usage
+from .. import db, llmlog, market, notify, usage
 from ..config import Settings, env
 from . import LEAD_DIR, book, context, discord, watch_yaml
 
@@ -498,20 +498,6 @@ def deltas(settings: Settings, moves: list[dict], prices: dict[str, float]) -> l
     return book.delta_rows(settings, weights, prices, restricted, instruments, extra)
 
 
-def _prices(tickers: list[str]) -> dict[str, float]:
-    import yfinance as yf
-
-    if not tickers:
-        return {}
-    try:
-        df = yf.download(sorted(set(tickers)), period="5d", auto_adjust=False, progress=False)["Close"]
-        last = df.ffill().iloc[-1]
-        return {k: float(v) for k, v in last.items() if v == v}
-    except Exception:  # noqa: BLE001
-        log.exception("leadwatch: price fetch failed")
-        return {}
-
-
 # ------------------------------------------------------------------------------------------------- job
 def run(settings: Settings, *, dry_run: bool = False, seed: bool = False, now: datetime | None = None) -> dict:
     summary = _run(settings, dry_run=dry_run, seed=seed)
@@ -573,7 +559,7 @@ def _run(settings: Settings, *, dry_run: bool = False, seed: bool = False) -> di
             return summary
     moves = (ex or {}).get("moves", [])
     changed = [m for m in moves if m["action"] != "hold"] if (ex or {}).get("full_list") else moves
-    prices = _prices(list({m["ticker"].upper() for m in moves} | set(settings.tickers)))
+    prices = market.latest_prices(list({m["ticker"].upper() for m in moves} | set(settings.tickers)))
     rows = deltas(settings, changed, prices)
     full_rows = deltas(settings, moves, prices) if (ex or {}).get("full_list") else []
 

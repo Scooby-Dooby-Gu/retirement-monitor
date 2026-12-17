@@ -70,8 +70,10 @@ def nyse_open(d: date) -> bool:
     return d.weekday() < 5 and d not in nyse_holidays(d.year)
 
 
-def _from_yfinance(symbols: list[str], period: str) -> pd.DataFrame:
-    df = yf.download(symbols, period=period, interval="1d", auto_adjust=True, progress=False, threads=True)
+def _from_yfinance(symbols: list[str], period: str | None = "2y", start: str | None = None) -> pd.DataFrame:
+    """Adjusted daily closes, one column per symbol. Give `period` (e.g. "2y") or `start` (YYYY-MM-DD)."""
+    kw = {"start": start} if start else {"period": period}
+    df = yf.download(symbols, interval="1d", auto_adjust=True, progress=False, threads=True, **kw)
     if df.empty:
         return df
     closes = df["Close"] if isinstance(df.columns, pd.MultiIndex) else df[["Close"]].rename(columns={"Close": symbols[0]})
@@ -79,12 +81,16 @@ def _from_yfinance(symbols: list[str], period: str) -> pd.DataFrame:
     return closes
 
 
-def _from_stooq(symbol: str) -> pd.Series:
-    url = f"https://stooq.com/q/d/l/?s={symbol.lower()}.us&i=d"
+def _stooq(symbol: str, start: str | None = None) -> pd.DataFrame:
+    """Stooq's daily CSV for a US symbol (unadjusted), indexed by date."""
+    url = f"https://stooq.com/q/d/l/?s={symbol.lower()}.us&i=d" + (f"&d1={start.replace('-', '')}" if start else "")
     resp = httpx.get(url, timeout=20)
     resp.raise_for_status()
-    df = pd.read_csv(io.StringIO(resp.text), parse_dates=["Date"])
-    return df.set_index("Date")["Close"].rename(symbol)
+    return pd.read_csv(io.StringIO(resp.text), parse_dates=["Date"]).set_index("Date")
+
+
+def _from_stooq(symbol: str) -> pd.Series:
+    return _stooq(symbol)["Close"].rename(symbol)
 
 
 def _from_cache(symbol: str) -> pd.Series:
@@ -168,3 +174,74 @@ def fetch_closes(symbols: list[str], period: str = "2y") -> pd.DataFrame:
         ]
         db.save_prices(conn, rows)
     return closes
+
+
+def adjusted_closes(symbols: list[str], start: str) -> pd.DataFrame:
+    """Split/dividend-adjusted closes from `start`, straight from Yahoo (no cache, no live overlay)."""
+    return _from_yfinance(symbols, start=start)
+
+
+def latest_prices(symbols: list[str]) -> dict[str, float]:
+    """The last price for each symbol: Finnhub's real-time quote where there is one, else Yahoo's latest
+    unadjusted close. Never raises; a symbol with no price is left out."""
+    symbols = sorted(set(symbols))
+    if not symbols:
+        return {}
+    out = {s: px for s, (_t, px) in finnhub_quotes(symbols).items()}
+    rest = [s for s in symbols if s not in out]
+    if rest:
+        try:
+            df = yf.download(rest, period="5d", auto_adjust=False, progress=False)["Close"]
+            last = df.ffill().iloc[-1]
+            if not isinstance(last, pd.Series):   # one symbol: a scalar
+                last = pd.Series({rest[0]: last})
+            out |= {k: float(v) for k, v in last.items() if v == v}
+        except Exception:  # noqa: BLE001
+            log.exception("latest price fetch failed for %s", rest)
+    return out
+
+
+# --------------------------------------------------------------------------------------------
+# Daily open / high / low / close history (for backtests; stored by analytics.update_prices)
+# --------------------------------------------------------------------------------------------
+
+def _ohlc_yfinance(symbols: list[str], start: str) -> dict[str, pd.DataFrame]:
+    # auto_adjust=False: real traded open/close prices (what a sell would actually have filled at),
+    # plus Adj Close for total-return math.
+    df = yf.download(symbols, start=start, interval="1d", auto_adjust=False, progress=False,
+                     threads=True, group_by="ticker")
+    out = {}
+    if df.empty:
+        return out
+    for sym in symbols:
+        try:
+            sub = df[sym] if isinstance(df.columns, pd.MultiIndex) else df
+        except KeyError:
+            continue
+        sub = sub.dropna(subset=["Open", "Close"])
+        if sub.empty:
+            continue
+        sub.index = pd.to_datetime(sub.index).tz_localize(None).normalize()
+        out[sym] = pd.DataFrame({
+            "open": sub["Open"], "high": sub["High"], "low": sub["Low"], "close": sub["Close"],
+            "adj_close": sub.get("Adj Close", sub["Close"]), "volume": sub["Volume"],
+        })
+    return out
+
+
+def _ohlc_stooq(symbol: str, start: str) -> pd.DataFrame:
+    df = _stooq(symbol, start)
+    return pd.DataFrame({"open": df["Open"], "high": df["High"], "low": df["Low"], "close": df["Close"],
+                         "adj_close": df["Close"], "volume": df.get("Volume", 0)})
+
+
+def fetch_ohlc(symbols: list[str], start: str) -> dict[str, pd.DataFrame]:
+    """Daily OHLC from `start`, per symbol: Yahoo first, Stooq for any symbol Yahoo didn't return."""
+    data = _ohlc_yfinance(symbols, start)
+    for sym in [s for s in symbols if s not in data]:
+        try:
+            log.warning("yfinance had no OHLC for %s; trying Stooq", sym)
+            data[sym] = _ohlc_stooq(sym, start)
+        except Exception as exc:  # noqa: BLE001
+            log.error("no OHLC for %s from any source: %s", sym, exc)
+    return data

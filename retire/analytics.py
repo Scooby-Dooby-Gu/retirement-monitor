@@ -1,20 +1,17 @@
 """Portfolio risk analytics and a daily open/close price history for backtesting.
 
-All math here is deterministic. Prices come from yfinance (Stooq as backup) and are stored in the
+All math here is deterministic. Prices come from market.fetch_ohlc (Yahoo, Stooq as backup) and are stored in the
 `ohlc` table, so backtests run from the local database and give the same answer every time.
 """
 from __future__ import annotations
 
-import io
 import logging
 import math
 
-import httpx
 import numpy as np
 import pandas as pd
-import yfinance as yf
 
-from . import db
+from . import db, market
 from .config import Settings
 from .portfolio import combined_holdings
 
@@ -28,48 +25,9 @@ TRADING_DAYS = 252
 # Daily open / high / low / close history
 # --------------------------------------------------------------------------------------------
 
-def _ohlc_yfinance(symbols: list[str], start: str) -> dict[str, pd.DataFrame]:
-    # auto_adjust=False: real traded open/close prices (what a sell would actually have filled at),
-    # plus Adj Close for total-return math.
-    df = yf.download(symbols, start=start, interval="1d", auto_adjust=False, progress=False,
-                     threads=True, group_by="ticker")
-    out = {}
-    if df.empty:
-        return out
-    for sym in symbols:
-        try:
-            sub = df[sym] if isinstance(df.columns, pd.MultiIndex) else df
-        except KeyError:
-            continue
-        sub = sub.dropna(subset=["Open", "Close"])
-        if sub.empty:
-            continue
-        sub.index = pd.to_datetime(sub.index).tz_localize(None).normalize()
-        out[sym] = pd.DataFrame({
-            "open": sub["Open"], "high": sub["High"], "low": sub["Low"], "close": sub["Close"],
-            "adj_close": sub.get("Adj Close", sub["Close"]), "volume": sub["Volume"],
-        })
-    return out
-
-
-def _ohlc_stooq(symbol: str, start: str) -> pd.DataFrame:
-    url = f"https://stooq.com/q/d/l/?s={symbol.lower()}.us&i=d&d1={start.replace('-', '')}"
-    resp = httpx.get(url, timeout=20)
-    resp.raise_for_status()
-    df = pd.read_csv(io.StringIO(resp.text), parse_dates=["Date"]).set_index("Date")
-    return pd.DataFrame({"open": df["Open"], "high": df["High"], "low": df["Low"], "close": df["Close"],
-                         "adj_close": df["Close"], "volume": df.get("Volume", 0)})
-
-
 def update_prices(symbols: list[str], start: str = PROJECT_START) -> dict[str, dict]:
     """Download daily OHLC for `symbols` from `start` to the latest trading day and store it. Idempotent."""
-    data = _ohlc_yfinance(symbols, start)
-    for sym in [s for s in symbols if s not in data]:
-        try:
-            log.warning("yfinance had no OHLC for %s; trying Stooq", sym)
-            data[sym] = _ohlc_stooq(sym, start)
-        except Exception as exc:  # noqa: BLE001
-            log.error("no OHLC for %s from any source: %s", sym, exc)
+    data = market.fetch_ohlc(symbols, start)
     summary = {}
     with db.connect() as conn:
         for sym, df in data.items():
