@@ -8,7 +8,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from . import llm, news
+from . import llm, news, owners
 from .detector import Move
 
 log = logging.getLogger(__name__)
@@ -39,7 +39,8 @@ class Triage(BaseModel):
     explains_move: bool = Field(default=True, description="True if the news plausibly explains a move this size")
 
 
-SYSTEM = """You are a careful financial news analyst helping a couple understand why one of their \
+def system_prompt(p: dict | None = None) -> str:
+    return f"""You are a careful financial news analyst helping {owners.who(p)} understand why one of their \
 stocks moved sharply today. You are given the move (already computed) and a numbered list of recent \
 headlines and SEC filings.
 
@@ -102,7 +103,7 @@ def triage(move: Move, name: str, llm_cfg: dict, triage_cfg: dict) -> dict:
     items = news.gather(move.ticker, name, triage_cfg["news_lookback_days"], triage_cfg["max_headlines"])
     result: dict = {"items": [it.to_dict() for it in items], "llm": None, "error": None}
     try:
-        t, meta = llm.structured(llm_cfg, SYSTEM, _prompt(move, name, items), Triage, check=_check(items),
+        t, meta = llm.structured(llm_cfg, system_prompt(), _prompt(move, name, items), Triage, check=_check(items),
                                  purpose="triage", ticker=move.ticker)
         result["llm"] = t.model_dump() | {"meta": meta}
         result["sources"] = [items[i].to_dict() for i in t.source_ids[:3]]

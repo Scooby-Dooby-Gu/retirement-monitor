@@ -1,18 +1,20 @@
 """Who the portfolio is for, from the `owners` section of config.yaml. Every model prompt describes the owners
 with these phrases, so a change of circumstances is a config edit, not a code edit.
 
-Read once per process when a prompt module is imported (prompts are module constants so they cache), always
-from the repo's config.yaml. Names never appear: the prompts say "a couple" and "Account A/B".
+Read once per process (cached), always from the repo's config.yaml. Every prompt is built by a function that
+takes an optional profile, so a test or a what-if run can pass a different one. Names never appear: the prompts
+say "a couple" (`owners.who` in config) and "Account A/B".
 """
 from __future__ import annotations
 
+import re
 from functools import lru_cache
 
 import yaml
 
 from .config import ROOT
 
-DEFAULTS = {"years_to_retirement": 30, "accounts": "IRA", "goal": "growth", "new_money_here": False}
+DEFAULTS = {"who": "a couple", "years_to_retirement": 30, "accounts": "IRA", "goal": "growth", "new_money_here": False}
 TAX_FREE = {"ira", "roth ira", "401k", "403b"}          # selling inside these costs no tax
 GOALS = ("growth", "balanced", "income")
 
@@ -42,9 +44,25 @@ def tax_free(p: dict | None = None) -> bool:
     return str(_p(p)["accounts"]).strip().lower() in TAX_FREE
 
 
-def portfolio(p: dict | None = None, *, n_accounts: str = "", whose: str = "a couple's") -> str:
+def who(p: dict | None = None) -> str:
+    """Who the owners are, with an article: "a couple", "a family", "an investor"."""
+    return str(_p(p)["who"])
+
+
+def whose(p: dict | None = None) -> str:
+    """ "a couple's" """
+    return who(p) + "'s"
+
+
+def the_owners(p: dict | None = None) -> str:
+    """ "the couple" (who, with "the" for its article)."""
+    return re.sub(r"^(a|an)\s+", "the ", who(p))
+
+
+def portfolio(p: dict | None = None, *, n_accounts: str = "", whose: str | None = None) -> str:
     """e.g. "a couple's long-term growth portfolio of stocks, held in two IRAs"."""
     p = _p(p)
+    whose = whose or (who(p) + "'s")
     kind = {"growth": "long-term growth", "balanced": "balanced", "income": "income"}[p["goal"]]
     acct = str(p["accounts"])
     where = f"{acct}s" if acct[:1].isupper() else f"{acct} accounts"     # IRAs, Roth IRAs; taxable accounts

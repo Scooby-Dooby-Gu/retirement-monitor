@@ -14,7 +14,7 @@ import logging
 
 import pandas as pd
 
-from . import db, news_prior, providers
+from . import db, news_prior, owners, providers
 from .config import Settings
 
 log = logging.getLogger(__name__)
@@ -22,7 +22,8 @@ log = logging.getLogger(__name__)
 HORIZONS = (5, 20)
 LESSON_MODELS = ("opus", "opus_agent")
 
-LESSON_SYSTEM = """You review your own past calls on a couple's stock alerts. You made a SELL or HOLD \
+def lesson_system(p: dict | None = None) -> str:
+    return f"""You review your own past calls on {owners.whose(p)} stock alerts. You made a SELL or HOLD \
 call after a big one-day move; now you can see what happened. Write one or two plain sentences: a lesson you \
 want to remember for similar situations next time. If the call was right for the right reasons, say what to \
 keep doing. One case proves little, so phrase it as a habit or a caution, not a rule, and don't mention the \
@@ -101,7 +102,7 @@ def write_lessons(settings: Settings, client=None, limit: int = 10) -> int:
     for r, scores in todo:
         try:
             reply = providers.anthropic_message(
-                model=model, system=LESSON_SYSTEM, content=_lesson_prompt(r, scores), purpose="lesson", effort="low",
+                model=model, system=lesson_system(), content=_lesson_prompt(r, scores), purpose="lesson", effort="low",
                 max_tokens=4000, schema=LESSON_SCHEMA, client=client, require_end_turn=True, ref=f"lesson:{r['id']}",
                 alert_id=r["alert_id"], ticker=r["ticker"])
             text = reply.text

@@ -15,7 +15,8 @@ class Narrative(BaseModel):
     watch_items: list[str] = Field(description="0-3 short bullet points worth keeping an eye on")
 
 
-SYSTEM = f"""You write a short monthly letter to a couple about {owners.portfolio(whose="their")}. {owners.stage()} \
+def system_prompt(p: dict | None = None) -> str:
+    return f"""You write a short monthly letter to {owners.who(p)} about {owners.portfolio(p, whose="their")}. {owners.stage(p)} \
 They are smart \
 but not finance professionals, and they do not want to log in to their broker.
 
@@ -80,7 +81,7 @@ def _number_check(facts: str):
 def write_narrative(stats: dict, alerts: list[dict], llm_cfg: dict) -> tuple[Narrative | None, str | None]:
     facts = facts_text(stats, alerts)
     try:
-        n, meta = llm.structured(llm_cfg, SYSTEM, f"FACTS:\n{facts}", Narrative, check=_number_check(facts), purpose="recap")
+        n, meta = llm.structured(llm_cfg, system_prompt(), f"FACTS:\n{facts}", Narrative, check=_number_check(facts), purpose="recap")
         log.info("recap narrative written by %s", meta)
         return n, None
     except llm.LLMError as exc:

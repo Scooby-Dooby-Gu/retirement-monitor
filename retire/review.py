@@ -23,7 +23,8 @@ class WeeklyNote(BaseModel):
     flags: list[str] = Field(description="0 to 3 short things worth watching")
 
 
-SYSTEM = f"""You write a short weekly risk note about {owners.portfolio()}. {owners.stage()} They are smart \
+def system_prompt(p: dict | None = None) -> str:
+    return f"""You write a short weekly risk note about {owners.portfolio(p)}. {owners.stage(p)} They are smart \
 but not finance professionals. The numbers were computed for you; explain what changed this week and what \
 stands out (concentration, a holding whose risk grew, a sector that dominates).
 
@@ -110,7 +111,7 @@ def _check(facts: str):
 def write_note(review: dict, llm_cfg: dict) -> tuple[WeeklyNote | None, str | None]:
     facts = facts_text(review["facts"])
     try:
-        note, meta = llm.structured(llm_cfg, SYSTEM, f"FACTS:\n{facts}", WeeklyNote, check=_check(facts), purpose="review")
+        note, meta = llm.structured(llm_cfg, system_prompt(), f"FACTS:\n{facts}", WeeklyNote, check=_check(facts), purpose="review")
         log.info("weekly note written by %s", meta)
         return note, None
     except llm.LLMError as exc:

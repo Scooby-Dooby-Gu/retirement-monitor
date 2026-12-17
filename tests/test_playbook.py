@@ -48,7 +48,7 @@ def test_read_paper_without_text_and_unknown_id(tmp_path, monkeypatch):
 
 
 def test_agent_gets_the_full_brief_and_the_tool():
-    assert playbook.SIZING in agent.SYSTEM and playbook.TRENDS in agent.SYSTEM
+    assert playbook.SIZING in agent.system_prompt({}) and playbook.TRENDS in agent.system_prompt({})
     assert "read_paper" in [t["name"] for t in agent.TOOLS]
 
 
@@ -59,7 +59,7 @@ def _ctx():
 def test_decision_prompts_get_the_trend_brief_and_a_new_version(monkeypatch):
     monkeypatch.setattr(decide, "render_prompt", lambda c: "U")
     plain = decide.build_request(_ctx())
-    assert plain["system"] == decide.SYSTEM and plain["version"] == "v1"
+    assert plain["system"] == decide.system_prompt() and plain["version"] == "v1"
     r1 = decide.build_request(_ctx(), brief=True)
     assert r1["version"] == f"v1+{playbook.BRIEF_VERSION}"
     assert playbook.TRENDS in r1["system"] and playbook.SIZING not in r1["system"]
@@ -71,4 +71,4 @@ def test_agent_brief_parts():
     full, sizing, none = (agent.system_prompt({"brief": b}) for b in ("full", "sizing", "none"))
     assert playbook.TRENDS in full and playbook.SIZING in full
     assert playbook.TRENDS not in sizing and playbook.SIZING in sizing
-    assert none == agent.SYSTEM_BASE and agent.system_prompt({}) == full
+    assert none == agent.base_prompt() and agent.system_prompt({}) == full

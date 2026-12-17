@@ -1,7 +1,7 @@
-from retire import agent, decide, owners, recap, review, triage
+from retire import agent, decide, learn, owners, recap, review, triage
 
-GROWTH = dict(years_to_retirement=30, accounts="IRA", goal="growth", new_money_here=False)
-RETIRED = dict(years_to_retirement=0, accounts="taxable", goal="income", new_money_here=False)
+GROWTH = dict(who="a couple", years_to_retirement=30, accounts="IRA", goal="growth", new_money_here=False)
+RETIRED = dict(who="a couple", years_to_retirement=0, accounts="taxable", goal="income", new_money_here=False)
 
 
 def test_growth_profile_phrases():
@@ -21,8 +21,21 @@ def test_retired_profile_phrases():
 
 def test_prompts_use_config_profile():
     p = owners.profile()
-    for text in (decide.SYSTEM, agent.SYSTEM_BASE):
+    for text in (decide.system_prompt(), agent.base_prompt()):
         assert owners.facts(p) in text
-    assert owners.stage(p) in review.SYSTEM and owners.stage(p) in recap.SYSTEM
-    for text in (decide.SYSTEM, agent.SYSTEM_BASE, review.SYSTEM, recap.SYSTEM, triage.SYSTEM):
+    assert owners.stage(p) in review.system_prompt() and owners.stage(p) in recap.system_prompt()
+    prompts = (decide.system_prompt(), agent.base_prompt(), review.system_prompt(), recap.system_prompt(),
+               triage.system_prompt(), learn.lesson_system())
+    for text in prompts:
         assert "{" not in text.split("REFERENCE")[0] and "Simon" not in text and "Valentina" not in text
+
+
+def test_prompts_follow_a_different_profile():
+    solo = dict(RETIRED, who="an investor")
+    assert "an investor understand" in triage.system_prompt(solo)
+    assert "an investor's stock alerts" in learn.lesson_system(solo)
+    assert "The investor decide" in agent.base_prompt(solo) and "retired" in agent.base_prompt(solo)
+    assert "large loss" in decide.system_prompt(solo)
+    assert "letter to an investor" in recap.system_prompt(solo)
+    assert "couple" not in " ".join([triage.system_prompt(solo), learn.lesson_system(solo), agent.base_prompt(solo),
+                                     decide.system_prompt(solo), recap.system_prompt(solo), review.system_prompt(solo)])

@@ -63,7 +63,8 @@ SCHEMA = {
     "additionalProperties": False,
 }
 
-SYSTEM = f"""You are a risk manager for {owners.portfolio()}. {owners.facts()} {owners.tradeoff()}
+def system_prompt(p: dict | None = None) -> str:
+    return f"""You are a risk manager for {owners.portfolio(p)}. {owners.facts(p)} {owners.tradeoff(p)}
 
 One of their holdings just made an unusually large move that is not explained by its sector. \
 Decide whether to reduce risk by SELLING the entire position at the current price, or to HOLD it. \
@@ -155,10 +156,10 @@ Decide: SELL the whole position now, or HOLD it."""
 def build_request(c: dict, brief: bool = False) -> dict:
     """The request for one alert. brief=True adds the research brief (playbook.for_decisions) to the system
     prompt (and to Jev's state) and tags the version v1+<brief>, so the scoreboard keeps them apart."""
-    system, user = SYSTEM, render_prompt(c)
+    system, user = system_prompt(), render_prompt(c)
     req = {"ctx": c, "version": "v1", "system": system, "user": user, "schema": SCHEMA, "parse": Decision,
            "jev_state": system + "\n\n" + user,
-           "jev_instructions": f"Should the owners sell the whole position now, or hold it, judged over the "
+           "jev_instructions": f"Should {owners.the_owners()} sell the whole position now, or hold it, judged over the "
                                f"next {HORIZON_DAYS} trading days? Buying more is not allowed.",
            "jev_criteria": {
                "SELL": "The stock is likely to be lower in a month; exiting now reduces risk.",
@@ -279,8 +280,8 @@ def ask_one(label: str, cfg: dict, req: dict | str, timeout: float = 120) -> dic
         except Exception as exc:  # noqa: BLE001
             return {"model": label, "model_id": f"rule:{cfg['model']}", "error": f"{type(exc).__name__}: {exc}"}
     if isinstance(req, str):
-        req = {"version": "v1", "system": SYSTEM, "user": req, "schema": SCHEMA, "parse": Decision,
-               "jev_state": SYSTEM + "\n\n" + req, "jev_instructions": "", "jev_criteria": {"SELL": "", "HOLD": ""}}
+        req = {"version": "v1", "system": system_prompt(), "user": req, "schema": SCHEMA, "parse": Decision,
+               "jev_state": system_prompt() + "\n\n" + req, "jev_instructions": "", "jev_criteria": {"SELL": "", "HOLD": ""}}
     prompt = req["user"]
     row = {"model": label, "model_id": cfg["model"], "prompt": f"[{req['version']}]\n{prompt}"}
     if not providers.has_key(cfg["provider"]):

@@ -97,7 +97,7 @@ def cmd_bench(settings, args) -> None:
         for _ in range(args.runs):
             t0 = datetime.now()
             try:
-                result, meta = llm.structured(cfg, triage.SYSTEM, prompt, triage.Triage, check=triage._check(items), purpose="bench")
+                result, meta = llm.structured(cfg, triage.system_prompt(), prompt, triage.Triage, check=triage._check(items), purpose="bench")
                 ok += 1
                 tries.append(meta["attempt"])
                 last = result

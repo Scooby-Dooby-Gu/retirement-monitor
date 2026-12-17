@@ -148,8 +148,10 @@ TOOLS = [
          "required": ["decision", "p_lower", "reasoning", "key_facts", "plan"], "additionalProperties": False}},
 ]
 
-SYSTEM = f"""You are the risk reviewer for {owners.portfolio(n_accounts="two")} (Account A and Account B). \
-{owners.facts()} A local model and fixed rules have escalated something to you because it may need a \
+def base_prompt(p: dict | None = None) -> str:
+    """The agent's system prompt without the research brief."""
+    return f"""You are the risk reviewer for {owners.portfolio(p, n_accounts="two")} (Account A and Account B). \
+{owners.facts(p)} A local model and fixed rules have escalated something to you because it may need a \
 decision. You can look things up with tools before answering.
 
 How to work:
@@ -169,18 +171,16 @@ come down, use scale_out_25/33/50. If the reason to own it is broken, exit. Say 
 - Weigh what the news means for the business, whether the move looks like an overreaction or the start of a \
 trend, the stock's volatility, and how much of the portfolio is at stake. Concentration and risk to the whole \
 portfolio matter more than any one stock's story.
-- {owners.tradeoff()} {owners.cut_rule()}
+- {owners.tradeoff(p)} {owners.cut_rule(p)}
 - Be calibrated: p_lower near 0.5 when the evidence is mixed, far from it only when it is strong. Simple rules \
 are hard to beat after big moves; say so when you have no edge.
-- Use only what the tools and the brief show. The couple decide; you propose. Write plainly, without jargon."""
-SYSTEM_BASE = SYSTEM
-SYSTEM += "\n\n" + playbook.for_agent()   # the full brief; config agent.brief picks the part per run
+- Use only what the tools and the brief show. {owners.the_owners(p).capitalize()} decide; you propose. Write plainly, without jargon."""
 
 
 def system_prompt(c: dict) -> str:
     """The system prompt with the research brief chosen in config agent.brief (full, sizing or none)."""
     text = playbook.for_agent(c.get("brief", "full"))
-    return SYSTEM_BASE + ("\n\n" + text if text else "")
+    return base_prompt() + ("\n\n" + text if text else "")
 
 
 # --------------------------------------------------------------------------------------------

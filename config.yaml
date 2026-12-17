@@ -46,6 +46,7 @@ securities:
   WDAY: { name: Workday,              benchmark: IGV }
 
 owners:                           # who the portfolio is for; every model prompt describes them from this
+  who: a couple                   # with its article, e.g. "a couple", "an investor" (never names)
   years_to_retirement: 30         # 0 = retired (prompts then favour avoiding large losses)
   accounts: IRA                   # IRA, Roth IRA, 401k (no tax on selling) or taxable
   goal: growth                    # growth, balanced or income
