@@ -30,7 +30,7 @@ import math
 import numpy as np
 import pandas as pd
 
-from . import analytics, escalate
+from . import escalate
 from .config import Settings
 from .portfolio import combined_holdings
 

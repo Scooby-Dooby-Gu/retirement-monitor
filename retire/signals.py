@@ -16,6 +16,8 @@ import math
 import numpy as np
 import pandas as pd
 
+from . import fmt
+
 N_MONTHS = 5
 S_STAR = 0.89
 
@@ -25,10 +27,6 @@ def strength(monthly: pd.Series, n: int = N_MONTHS) -> pd.Series:
     ref = monthly.shift(1).ewm(alpha=1 / n, adjust=False).mean()
     sig = monthly.diff().abs().shift(1).ewm(alpha=1 / n, adjust=False).mean()
     return (monthly - ref) / sig
-
-
-def _r(x, nd=2):
-    return None if x is None or not np.isfinite(x) else round(float(x), nd)
 
 
 def trend_signals(closes: pd.Series) -> dict:
@@ -47,14 +45,14 @@ def trend_signals(closes: pd.Series) -> dict:
     return {
         "as_of": px.index[-1].strftime("%Y-%m-%d"),
         "trend_strength": {
-            "s": _r(s), "saturated": _r(math.tanh(s / S_STAR)),
+            "s": fmt.rounded(s, 2), "saturated": fmt.rounded(math.tanh(s / S_STAR), 2),
             "reading": ("strong uptrend" if s > 2 else "uptrend" if s > 0.5 else "strong downtrend" if s < -2
                         else "downtrend" if s < -0.5 else "no clear trend"),
             "how": "price minus its 5-month exponential average, in units of its typical monthly move "
                    "[lemperiere_2014]; saturated = tanh(s/0.89), the paper's finding that very strong trends "
                    "predict no more than moderate ones"},
         "turning_point": {
-            "flag": turning, "ret_1m_pct": _r(r1), "ret_3m_pct": _r(r3), "ret_12m_pct": _r(r12),
+            "flag": turning, "ret_1m_pct": fmt.rounded(r1, 2), "ret_3m_pct": fmt.rounded(r3, 2), "ret_12m_pct": fmt.rounded(r12, 2),
             "how": "flag = the last month's move runs against the 12-month trend, when 12-month trend rules make "
                    "their bad bets [wood_2021]"},
     }

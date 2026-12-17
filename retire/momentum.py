@@ -8,9 +8,7 @@ from __future__ import annotations
 
 import math
 
-
-def _f(x: float, nd: int = 1, suffix: str = "") -> str:
-    return "n/a" if x is None or (isinstance(x, float) and math.isnan(x)) else f"{x:+.{nd}f}{suffix}"
+from . import fmt
 
 
 def momentum_call(c: dict) -> dict:
@@ -20,7 +18,7 @@ def momentum_call(c: dict) -> dict:
     gap = (c["price"] / c["ma50"] - 1) * 100 if not math.isnan(c["ma50"]) else float("nan")
     sell = drop and below
     why = (f"Today's move is {'a drop' if drop else 'a rise'} of {abs(c['raw_pct']):.1f}%, and the price "
-           f"(${c['price']:.2f}) is {_f(gap)}% versus its 50-day average (${c['ma50']:.2f}). "
+           f"(${c['price']:.2f}) is {fmt.signed(gap)}% versus its 50-day average (${c['ma50']:.2f}). "
            + ("Both point down, so the rule says SELL." if sell else
               "The rule only sells a drop in a stock that is already below its 50-day average, so HOLD."))
     # p_sell is not a forecast here; 0.51/0.49 only keeps the call consistent for scoring.

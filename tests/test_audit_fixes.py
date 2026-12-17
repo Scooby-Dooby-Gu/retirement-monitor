@@ -5,7 +5,7 @@ import pandas as pd
 import pytest
 
 from retire import agent, analytics, backtest, config, db, escalate, evalset, jobs, learn, market, notify, sizing
-from tests.test_agent import ANSWER, _closes, _settings, tmpdb  # noqa: F401  (tmpdb is a fixture)
+from tests.test_agent import ANSWER, _closes, _settings
 
 
 def _with_cash(s, cash):

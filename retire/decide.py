@@ -27,7 +27,7 @@ import httpx
 import pandas as pd
 from pydantic import BaseModel, Field
 
-from . import analytics, db, llmlog, owners, playbook, providers
+from . import analytics, db, fmt, llmlog, owners, playbook, providers
 from .config import Settings
 from .momentum import momentum_call  # the free rule shown next to Opus (provider "rule")
 from .portfolio import combined_holdings
@@ -78,10 +78,6 @@ portfolio is at stake.
 Use only the facts given and what was knowable on the alert date; do not use knowledge of later events. \
 Be decisive and calibrated: p_sell is your probability that SELL is the better call, so p_sell >= 0.5 \
 should go with SELL and p_sell < 0.5 with HOLD."""
-
-
-def _f(x: float, nd: int = 1, suffix: str = "") -> str:
-    return "n/a" if x is None or (isinstance(x, float) and math.isnan(x)) else f"{x:+.{nd}f}{suffix}"
 
 
 def build_context(settings: Settings, alert, closes: pd.DataFrame) -> dict:
@@ -140,9 +136,9 @@ Headlines:
 {src}
 
 Recent price behaviour before today:
-5-day {_f(s['chg_5d_pct'], suffix='%')}, 20-day {_f(s['chg_20d_pct'], suffix='%')}, \
-60-day {_f(s['chg_60d_pct'], suffix='%')}, 1-year {_f(s['chg_250d_pct'], suffix='%')}; \
-{_f(s['drawdown_from_52w_high_pct'], suffix='%')} from its 52-week high.
+5-day {fmt.signed(s['chg_5d_pct'], suffix='%')}, 20-day {fmt.signed(s['chg_20d_pct'], suffix='%')}, \
+60-day {fmt.signed(s['chg_60d_pct'], suffix='%')}, 1-year {fmt.signed(s['chg_250d_pct'], suffix='%')}; \
+{fmt.signed(s['drawdown_from_52w_high_pct'], suffix='%')} from its 52-week high.
 Risk (1 year of daily data): annualised volatility {s['vol_ann_pct']:.0f}%, beta to S&P 500 \
 {s['beta_spy']:.2f}, beta to sector {s['beta_sector']:.2f}, 1-day 95% VaR {s['var95_1d_pct']:.1f}%, \
 expected shortfall {s['cvar95_1d_pct']:.1f}%.

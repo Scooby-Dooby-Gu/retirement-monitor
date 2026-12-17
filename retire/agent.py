@@ -13,14 +13,13 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 import time
 from typing import Literal
 
 import pandas as pd
 from pydantic import BaseModel, Field, ValidationError
 
-from . import analytics, db, decide, escalate, llmlog, news, news_prior, owners, papers, playbook, providers, signals, sizing
+from . import analytics, db, decide, escalate, fmt, llmlog, news, news_prior, owners, papers, playbook, providers, signals, sizing
 from .config import Settings, env
 from .portfolio import combined_holdings
 
@@ -187,10 +186,6 @@ def system_prompt(c: dict) -> str:
 # Tools
 # --------------------------------------------------------------------------------------------
 
-def _r(x, nd=1):
-    return None if x is None or (isinstance(x, float) and math.isnan(x)) else round(float(x), nd)
-
-
 class Toolbox:
     """Runs the agent's lookups. `cutoff` (YYYY-MM-DD) hides prices from that day on, for runs on past alerts."""
 
@@ -230,20 +225,20 @@ class Toolbox:
         px = self.closes[cols].ffill().dropna()
         chg = px.pct_change() * 100
         tail = px.tail(days)
-        rows = [{"date": d.strftime("%Y-%m-%d"), "close": _r(tail.loc[d, t], 2),
-                 **{f"{c}_day_pct": _r(chg.loc[d, c], 2) for c in cols}} for d in tail.index]
+        rows = [{"date": d.strftime("%Y-%m-%d"), "close": fmt.rounded(tail.loc[d, t], 2),
+                 **{f"{c}_day_pct": fmt.rounded(chg.loc[d, c], 2) for c in cols}} for d in tail.index]
         p = px[t]
 
         def ch(n):
-            return _r((p.iloc[-1] / p.iloc[-1 - n] - 1) * 100) if len(p) > n else None
+            return fmt.rounded((p.iloc[-1] / p.iloc[-1 - n] - 1) * 100) if len(p) > n else None
 
         summary = {"last_date": rows[-1]["date"] if rows else None, "chg_5d_pct": ch(5), "chg_20d_pct": ch(20),
                    "chg_60d_pct": ch(60), "chg_250d_pct": ch(250),
-                   "from_52w_high_pct": _r((p.iloc[-1] / p.tail(252).max() - 1) * 100),
+                   "from_52w_high_pct": fmt.rounded((p.iloc[-1] / p.tail(252).max() - 1) * 100),
                    "sector_etf": bench if bench != t else None}
         for c in cols[1:]:
             q = px[c]
-            summary[f"{c}_chg_20d_pct"] = _r((q.iloc[-1] / q.iloc[-21] - 1) * 100) if len(q) > 20 else None
+            summary[f"{c}_chg_20d_pct"] = fmt.rounded((q.iloc[-1] / q.iloc[-21] - 1) * 100) if len(q) > 20 else None
         return {"summary": summary, "rows": rows}
 
     def news(self, ticker: str, days: int) -> dict:
@@ -277,19 +272,19 @@ class Toolbox:
         p = rep["portfolio"]
         return {
             "as_of": rep["as_of"], "lookback_days": rep["lookback_days"],
-            "portfolio": {"vol_ann_pct": _r(p["vol_ann"]), "beta_spy": _r(p["beta_spy"], 2),
-                          "var95_1d_pct": _r(p["var_1d_pct"], 2), "expected_shortfall_1d_pct": _r(p["cvar_1d_pct"], 2),
-                          "max_drawdown_pct": _r(p["max_drawdown_pct"]),
+            "portfolio": {"vol_ann_pct": fmt.rounded(p["vol_ann"]), "beta_spy": fmt.rounded(p["beta_spy"], 2),
+                          "var95_1d_pct": fmt.rounded(p["var_1d_pct"], 2), "expected_shortfall_1d_pct": fmt.rounded(p["cvar_1d_pct"], 2),
+                          "max_drawdown_pct": fmt.rounded(p["max_drawdown_pct"]),
                           "most_correlated": p["top_correlations"]},
-            "sector_weights_pct": {k: _r(v) for k, v in escalate.sector_weights(self.s, rep).items()},
+            "sector_weights_pct": {k: fmt.rounded(v) for k, v in escalate.sector_weights(self.s, rep).items()},
             "limits": {k: escalate.cfg(self.s)[k] for k in ("max_var_1d_pct", "max_holding_weight_pct",
                                                               "max_sector_weight_pct")},
-            "holdings": [{"ticker": h["ticker"], "weight_pct": _r(h["weight"]), "vol_ann_pct": _r(h["vol_ann"]),
-                          "beta_spy": _r(h["beta_spy"], 2), "var95_1d_pct": _r(h["var_1d_pct"], 2),
-                          "share_of_risk_pct": _r(h["risk_contrib_pct"]), "max_drawdown_pct": _r(h["max_drawdown_pct"]),
+            "holdings": [{"ticker": h["ticker"], "weight_pct": fmt.rounded(h["weight"]), "vol_ann_pct": fmt.rounded(h["vol_ann"]),
+                          "beta_spy": fmt.rounded(h["beta_spy"], 2), "var95_1d_pct": fmt.rounded(h["var_1d_pct"], 2),
+                          "share_of_risk_pct": fmt.rounded(h["risk_contrib_pct"]), "max_drawdown_pct": fmt.rounded(h["max_drawdown_pct"]),
                           "shares_by_account": {self.alias[a]: q for a, q in
                                                 self.holdings[h["ticker"]]["by_account"].items()},
-                          "gain_vs_cost_pct": _r((h["value"] / self.holdings[h["ticker"]]["cost_basis"] - 1) * 100)
+                          "gain_vs_cost_pct": fmt.rounded((h["value"] / self.holdings[h["ticker"]]["cost_basis"] - 1) * 100)
                           if self.holdings[h["ticker"]]["cost_basis"] else None}
                          for h in rep["holdings"]],
         }
@@ -319,9 +314,9 @@ class Toolbox:
                 if self.cutoff:            # an outcome counts only if its horizon had ended before the cutoff
                     i = idx.searchsorted(pd.Timestamp(r["date"]))
                     sc = {h: v for h, v in sc.items() if i + h < len(idx)}
-                calls.append({"date": r["date"], "ticker": r["ticker"], "move_pct": _r(r["raw_pct"]), "model": r["model"],
-                              "call": r["decision"], "p_lower": _r(r["p_sell"], 2),
-                              **{f"stock_after_{h}d_pct": _r(sc[h]["stock_pct"]) for h in sc},
+                calls.append({"date": r["date"], "ticker": r["ticker"], "move_pct": fmt.rounded(r["raw_pct"]), "model": r["model"],
+                              "call": r["decision"], "p_lower": fmt.rounded(r["p_sell"], 2),
+                              **{f"stock_after_{h}d_pct": fmt.rounded(sc[h]["stock_pct"]) for h in sc},
                               **{f"right_after_{h}d": bool(sc[h]["correct"]) for h in sc},
                               "reasoning": (r["reasoning"] or "")[:300] if r["model"] != "jev" else None})
             lessons = [{"ticker": x["ticker"], "written": x["created_at"][:10], "lesson": x["text"]}
@@ -331,7 +326,7 @@ class Toolbox:
         mine = ("opus", "opus_agent") if me == "opus_agent" else (me,)
         scored = [c for c in calls if c["model"] in mine and "right_after_20d" in c]
         hit = (sum(c["right_after_20d"] for c in scored) / len(scored)) if scored else None
-        return {"your_hit_rate_20d": _r(hit, 2) if hit is not None else "no scored calls yet",
+        return {"your_hit_rate_20d": fmt.rounded(hit, 2) if hit is not None else "no scored calls yet",
                 "scored_calls": len(scored), "calls": calls, "lessons": lessons}
 
     def trend_signals(self, ticker: str) -> dict:

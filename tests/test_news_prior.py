@@ -1,7 +1,7 @@
 """News vs no-news base rate (retire/news_prior.py): the rule, logging, backfill, scoring, the Opus brief."""
 import pytest
 
-from retire import agent, db, learn, llmlog, news_prior, notify, usage
+from retire import agent, db, learn, llmlog, news_prior, notify
 
 from test_agent import ANSWER, FakeClient, _alert, _block, _closes, _settings
 
