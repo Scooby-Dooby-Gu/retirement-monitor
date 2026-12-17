@@ -14,6 +14,7 @@ for CHECK_WINDOW after its time; a day, week or month slot until that period end
 one per kind per hour (jobs.send_failure).
 
 Emails that failed to send are a separate state machine, the outbox (notify.py), flushed at the start of each tick.
+All stored statuses and their allowed changes: states.py.
 """
 from __future__ import annotations
 
@@ -22,26 +23,16 @@ import logging
 import traceback
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
-from enum import Enum
 from typing import Callable
 
 from . import db, jobs, notify
 from .config import Settings
+from .states import RunStatus
 
 log = logging.getLogger(__name__)
 
 CHECK_WINDOW = timedelta(hours=4)   # a missed check time is still run this long afterwards
 WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
-
-
-class RunStatus(str, Enum):
-    OK = "ok"
-    MARKET_CLOSED = "market_closed"
-    PARTIAL = "partial"
-    ERROR = "error"
-
-
-DONE = (RunStatus.OK, RunStatus.MARKET_CLOSED)   # db.run_done counts these as finished
 
 
 @dataclass(frozen=True)

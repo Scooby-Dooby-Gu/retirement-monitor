@@ -105,9 +105,14 @@ def scale_shares(settings: Settings, prices: dict[str, float], ratio: float) -> 
     return sorted(rows, key=lambda r: (r["account"], r["value"]))
 
 
-def buyback_signals(sells: list[dict], closes: pd.DataFrame, today: date, max_days: int = 180) -> list[dict]:
-    """For each ticker's latest momentum SELL (within max_days), the first close after it above the 50-day average.
-    Returns signals whose crossing date is the latest close (so each fires once, on the day it happens)."""
+BUYBACK_GRACE_BARS = 5   # a crossing up to this many closes old still gets its (one) email
+
+
+def buyback_signals(sells: list[dict], closes: pd.DataFrame, today: date, max_days: int = 180,
+                    grace_bars: int = BUYBACK_GRACE_BARS) -> list[dict]:
+    """For each ticker's latest momentum SELL (within max_days), the first close after it above the 50-day average,
+    if that close is one of the last `grace_bars` closes. The caller sends each one once (runs kind "buyback"), so
+    a day the Mac was asleep or the job failed delays the email instead of losing it."""
     latest: dict[str, dict] = {}
     for s in sorted(sells, key=lambda s: s["date"]):
         latest[s["ticker"]] = s
@@ -122,8 +127,8 @@ def buyback_signals(sells: list[dict], closes: pd.DataFrame, today: date, max_da
         if not above.any():
             continue
         first = above[above].index[0]
-        if first != px.index[-1]:
-            continue          # crossed earlier (already emailed) or not today
+        if first not in px.index[-grace_bars:]:
+            continue          # crossed long ago: too late to be news
         out.append({"ticker": tk, "sell_date": s["date"], "alert_id": s["alert_id"],
                     "date": str(first.date()), "price": float(px.loc[first]), "ma50": float(ma.loc[first])})
     return out

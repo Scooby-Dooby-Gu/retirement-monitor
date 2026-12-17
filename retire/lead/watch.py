@@ -24,7 +24,8 @@ import json
 import logging
 from datetime import datetime, timezone
 
-from .. import db, market, notify
+from .. import db, market, notify, states
+from ..states import LeadPost
 from ..config import Settings
 from . import LEAD_DIR, book, cfg, discord, readers
 from .parse import looks_like_trade
@@ -43,7 +44,7 @@ CREATE TABLE IF NOT EXISTS lead_messages (
     text TEXT,
     images TEXT,                  -- JSON list of URLs
     seen_at TEXT NOT NULL,
-    alerted INTEGER NOT NULL DEFAULT 0,   -- 1 emailed, 2 judged chatter and not emailed
+    alerted INTEGER NOT NULL DEFAULT 0,   -- states.LeadPost: 0 new, 1 emailed, 2 judged chatter and held back
     extraction TEXT               -- Opus's JSON read of the message batch it was in
 );
 """
@@ -178,9 +179,7 @@ def _run(settings: Settings, *, dry_run: bool = False, seed: bool = False) -> di
                          to_et=lambda iso: _to_et(settings, iso))
     summary["emailed"] = notify.deliver(subject, html, kind="leadwatch", dry_run=dry_run)
     if not dry_run:
-        with db.connect() as conn:
-            for m in fresh:
-                conn.execute("UPDATE lead_messages SET alerted=1, extraction=? WHERE id=?", (json.dumps(ex), m["id"]))
+        _mark(fresh, LeadPost.EMAILED, ex)
     return summary
 
 
@@ -214,9 +213,17 @@ def _suppress(msgs: list[dict], ex: dict, dry_run: bool) -> None:
     SUPPRESSED_LOG.parent.mkdir(parents=True, exist_ok=True)
     with SUPPRESSED_LOG.open("a") as f:
         f.write(json.dumps(rec) + "\n")
+    _mark(msgs, LeadPost.HELD_BACK, ex)
+
+
+def _mark(msgs: list[dict], state: LeadPost, ex: dict | None) -> None:
+    """Move stored posts from new to emailed or held_back (states.LeadPost), with the read that decided it."""
     with db.connect() as conn:
         for m in msgs:
-            conn.execute("UPDATE lead_messages SET alerted=2, extraction=? WHERE id=?", (json.dumps(ex), m["id"]))
+            row = conn.execute("SELECT alerted FROM lead_messages WHERE id=?", (m["id"],)).fetchone()
+            new = states.check(LeadPost, row["alerted"] if row else None, state)
+            conn.execute("UPDATE lead_messages SET alerted=?, extraction=? WHERE id=?",
+                         (int(new), json.dumps(ex), m["id"]))
 
 
 # ----------------------------------------------------------------------------------------------- digest

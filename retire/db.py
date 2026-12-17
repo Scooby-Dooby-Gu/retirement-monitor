@@ -6,6 +6,7 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
+from . import states
 from .config import DB_PATH
 
 SCHEMA = """
@@ -31,7 +32,7 @@ CREATE TABLE IF NOT EXISTS runs (
     id         INTEGER PRIMARY KEY,
     kind       TEXT NOT NULL,         -- check | recap | failure_email
     slot       TEXT NOT NULL,         -- e.g. 2026-09-30T10:30 or 2026-09
-    status     TEXT NOT NULL,         -- ok | market_closed | error
+    status     TEXT NOT NULL,         -- states.RunStatus: ok | market_closed | partial | error
     detail     TEXT,
     created_at TEXT NOT NULL
 );
@@ -41,7 +42,7 @@ CREATE TABLE IF NOT EXISTS outbox (       -- emails that could not be sent; retr
     kind       TEXT NOT NULL,         -- e.g. alert-CRM, recap-2026-11
     subject    TEXT NOT NULL,
     html       TEXT NOT NULL,
-    status     TEXT NOT NULL,         -- pending | sent | gave_up
+    status     TEXT NOT NULL,         -- states.EmailStatus: pending | sent | gave_up
     attempts   INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
     created_at TEXT NOT NULL,
@@ -96,7 +97,7 @@ CREATE TABLE IF NOT EXISTS escalations (  -- tier 2 -> tier 3 decisions, escalat
     kind       TEXT NOT NULL,         -- alert | weekly
     alert_id   INTEGER,
     reasons    TEXT NOT NULL,         -- JSON list of plain-English reasons (empty = not escalated)
-    status     TEXT NOT NULL,         -- not_escalated | skipped | ran | failed
+    status     TEXT NOT NULL,         -- states.EscalationStatus: not_escalated | skipped | ran | failed
     detail     TEXT,
     plan_id    INTEGER
 );
@@ -110,7 +111,7 @@ CREATE TABLE IF NOT EXISTS plans (        -- Opus's proposals. Nothing is ever t
     p_sell     REAL,
     plan       TEXT NOT NULL,         -- JSON from the agent
     tool_log   TEXT,                  -- JSON list of the lookups it made
-    status     TEXT NOT NULL DEFAULT 'pending',   -- pending | approved | rejected
+    status     TEXT NOT NULL DEFAULT 'pending',   -- states.PlanStatus: pending | approved | rejected
     decided_at TEXT,
     note       TEXT
 );
@@ -182,6 +183,7 @@ def save_prices(conn, rows: list[tuple[str, str, float]]) -> None:
 
 
 def record_run(conn, kind: str, slot: str, status: str, detail: str = "") -> None:
+    status = states.RunStatus(status).value
     conn.execute(
         "INSERT INTO runs(kind, slot, status, detail, created_at) VALUES (?, ?, ?, ?, ?)",
         (kind, slot, status, detail, now_iso()),
@@ -189,10 +191,11 @@ def record_run(conn, kind: str, slot: str, status: str, detail: str = "") -> Non
 
 
 def run_done(conn, kind: str, slot: str) -> bool:
-    """True once any attempt at this slot finished (ok or market_closed; see scheduler.RunStatus)."""
+    """True once any attempt at this slot finished (states.RUN_DONE: ok or market_closed)."""
+    done = [s.value for s in states.RUN_DONE]
     row = conn.execute(
-        "SELECT 1 FROM runs WHERE kind = ? AND slot = ? AND status IN ('ok', 'market_closed')", (kind, slot)
-    ).fetchone()
+        f"SELECT 1 FROM runs WHERE kind = ? AND slot = ? AND status IN ({', '.join('?' * len(done))})",
+        (kind, slot, *done)).fetchone()
     return row is not None
 
 
@@ -236,6 +239,8 @@ def pending_emails(conn) -> list[sqlite3.Row]:
 
 
 def update_email(conn, email_id: int, status: str, error: str | None = None) -> None:
+    old = conn.execute("SELECT status FROM outbox WHERE id = ?", (email_id,)).fetchone()
+    status = states.check(states.EmailStatus, old["status"] if old else None, status).value
     conn.execute(
         "UPDATE outbox SET status = ?, attempts = attempts + 1, last_error = COALESCE(?, last_error),"
         " sent_at = CASE WHEN ? = 'sent' THEN ? ELSE sent_at END WHERE id = ?",
@@ -311,6 +316,7 @@ def all_decisions(conn) -> list[sqlite3.Row]:
 
 def save_escalation(conn, kind: str, alert_id, reasons: list[str], status: str, detail: str = "",
                     plan_id=None) -> int:
+    status = states.EscalationStatus(status).value
     cur = conn.execute(
         "INSERT INTO escalations(created_at, kind, alert_id, reasons, status, detail, plan_id) VALUES (?,?,?,?,?,?,?)",
         (now_iso(), kind, alert_id, json.dumps(reasons), status, detail, plan_id))
@@ -335,6 +341,10 @@ def list_plans(conn, status: str | None = None) -> list[sqlite3.Row]:
 
 
 def set_plan_status(conn, plan_id: int, status: str, note: str = "") -> None:
+    old = conn.execute("SELECT status FROM plans WHERE id = ?", (plan_id,)).fetchone()
+    if old is None:
+        raise ValueError(f"no plan {plan_id}")
+    status = states.check(states.PlanStatus, old["status"], status).value
     conn.execute("UPDATE plans SET status = ?, decided_at = ?, note = ? WHERE id = ?",
                  (status, now_iso(), note, plan_id))
 

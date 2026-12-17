@@ -60,7 +60,7 @@ def test_scale_shares_rounds_down():
     assert {r["delta"] for r in rows} == {101, 7}
 
 
-def test_buyback_fires_once_on_the_crossing_day():
+def test_buyback_signal_from_the_crossing_day_for_a_few_closes():
     px = pd.Series(np.r_[np.full(60, 100.0), np.linspace(99, 80, 20), np.linspace(81, 101, 21)],
                    index=pd.bdate_range("2026-06-01", periods=101))
     closes = pd.DataFrame({"AAA": px})
@@ -71,9 +71,11 @@ def test_buyback_fires_once_on_the_crossing_day():
     today = cross.date()
     hit = regime.buyback_signals(sells, closes.loc[:cross], today)
     assert len(hit) == 1 and hit[0]["date"] == str(cross.date())
-    nxt = px.index[px.index.get_loc(cross) + 1] if cross != px.index[-1] else None
-    if nxt is not None:
-        assert regime.buyback_signals(sells, closes.loc[:nxt], nxt.date()) == []
+    i = px.index.get_loc(cross)
+    nxt = px.index[i + 1]                       # a missed day: still signalled (run() emails it once)
+    assert regime.buyback_signals(sells, closes.loc[:nxt], nxt.date())[0]["date"] == str(cross.date())
+    late = px.index[i + regime.BUYBACK_GRACE_BARS]
+    assert regime.buyback_signals(sells, closes.loc[:late], late.date()) == []
 
 
 def test_run_monthly_then_change(tmpdb):
@@ -112,3 +114,21 @@ def test_run_sends_buyback_for_momentum_sell(tmpdb):
     assert any("back above its 50-day" in x[0] for x in tmpdb)
     out = regime.run(s, today=cross.date(), closes=closes)
     assert out["buybacks"] == []
+    nxt = px.index[px.index.get_loc(cross) + 1]          # the next day: already sent, not again
+    out = regime.run(s, today=nxt.date(), closes=pd.DataFrame({"AAA": px.loc[:nxt], "SPY": px.loc[:nxt]}))
+    assert out["buybacks"] == []
+
+
+def test_run_sends_a_missed_buyback_the_next_day(tmpdb):
+    s = _settings()
+    px = pd.Series(np.r_[np.full(60, 100.0), np.linspace(99, 80, 20), np.linspace(81, 101, 21)],
+                   index=pd.bdate_range("2026-06-01", periods=101))
+    ma = px.rolling(50).mean()
+    cross = [d for d in px.index[66:] if px[d] > ma[d]][0]
+    nxt = px.index[px.index.get_loc(cross) + 1]          # the job didn't run on the crossing day
+    with db.connect() as conn:
+        aid = db.save_alert(conn, str(px.index[65].date()), "AAA", -6.0, -5.0, -3.0, True, None)
+        conn.execute("INSERT INTO decisions(alert_id, model, decision, mode, created_at) "
+                     "VALUES (?, 'momentum', 'SELL', 'live', 'x')", (aid,))
+    out = regime.run(s, today=nxt.date(), closes=pd.DataFrame({"AAA": px.loc[:nxt], "SPY": px.loc[:nxt]}))
+    assert [b["ticker"] for b in out["buybacks"]] == ["AAA"]

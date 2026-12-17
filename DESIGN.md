@@ -253,12 +253,18 @@ flag  ⇔  |z| ≥ 2.5  AND  |r_s| ≥ 4%
 
 ### 6.2 Scheduling (`retire tick`)
 
-`launchd` runs `tick` every 15 minutes. `tick` works out what's due from the run log:
+`launchd` runs `tick` every 15 minutes. `tick` (`retire/scheduler.py`) walks a table of jobs (Discord watcher,
+swing check, learning loop, trend/regime, weekly review, recap); each job says which slots are due now, and a slot
+is finished once the run log has an `ok` or `market_closed` row for it (`partial` and `error` are retried):
 - **Swing checks** every 15 minutes from 09:45 to 15:45 ET, plus 16:15, on weekdays (config schedule.check_times). A missed check runs if the Mac wakes within 4 hours of its slot. If the market is closed that day, the run is recorded as `market_closed`.
 - **The recap** runs once the 1st at 08:00 ET has passed and the previous month's recap hasn't been sent. It catches up after sleep.
 - **Errors** go into the run log. A "needs attention" email is sent at most once per day, and the next tick retries.
 
 ### 6.3 Data (`retire/market.py`)
+
+Every price the app uses comes from `market.py`: daily closes (`fetch_closes`), daily OHLC for backtests
+(`fetch_ohlc`), the latest price for share counts (`latest_prices`: Finnhub's real-time quote, else Yahoo) and
+adjusted closes from a date (`adjusted_closes`).
 
 - Prices come from `yfinance` with adjusted closes and roughly 15-minute delay. A missing symbol is retried alone, then fetched from Stooq, then read from the SQLite cache.
 - Every fetched price is cached, which also gives the system its price history.
@@ -841,3 +847,42 @@ reasoning, full raw response, token counts (input, cached, output, reasoning), c
 and error. The log ignores `--db`, so backtests against eval databases land in the same place and survive
 rebuilds. Headers are never logged; key values and key-shaped strings are scrubbed; inline images are
 replaced by their size. It is also the budget ledger: `usage.py` and the escalation budget read from it.
+
+
+## Stored states and their transitions (`retire/states.py`)
+
+Every status the app stores is an enum in `states.py`, and `db.py` checks each change against the allowed
+transitions, so a bad write fails loudly instead of leaving a row in a state nothing handles:
+
+```mermaid
+stateDiagram-v2
+    state "runs (per scheduled slot)" as R {
+        [*] --> ok
+        [*] --> market_closed
+        [*] --> partial: retried next tick
+        [*] --> error: failure email, retried next tick
+    }
+    state "outbox (unsent email)" as O {
+        [*] --> pending
+        pending --> pending: retry failed
+        pending --> sent
+        pending --> gave_up: after 7 days
+    }
+    state "plans (agent proposal)" as P {
+        [*] --> plan_pending
+        plan_pending --> approved
+        plan_pending --> rejected
+        approved --> rejected: changed mind
+        rejected --> approved: changed mind
+    }
+    state "lead_messages (Discord post)" as L {
+        [*] --> new
+        new --> emailed
+        new --> held_back: chatter
+    }
+```
+
+Rules that act like state machines but keep no status column (the docstring of `states.py` lists each with the
+function that holds it): the decision record (a live answer can't be replaced by a backfill), same-day re-alerts,
+buy-back signals (armed by a momentum SELL, fired once by the first close above the 50-day average, now sent
+on the next run if the crossing day was missed), the monthly regime level, and a Discord channel's first read.
