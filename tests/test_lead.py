@@ -264,3 +264,25 @@ def test_evening_digest_lists_held_back_posts_once(tmpdb, monkeypatch):
     html = next(tmpdb.glob("*leadwatch_digest*.html")).read_text()
     assert "quiet day, nothing to add here" in html and "1 post held back" in html
     assert leadwatch.maybe_digest(s, now=datetime(2026, 12, 17, 22, 0, tzinfo=tz)) is None      # once a day
+
+
+def test_jev_state_and_classify_build_the_state_for_real(tmpdb, monkeypatch):
+    """jev_state and classify_jev run unpatched (only the HTTP call is faked): the new posts reach Jev's state."""
+    import httpx
+    monkeypatch.setattr(context, "HISTORY", tmpdb / "no_history.json")
+    s = _settings(classifier="jev")
+    msgs = [dict(_msg(1, "Lead", "Trimmed AAA"), channel="chat"), dict(_msg(2, "Lead", "lol"), channel="chat")]
+    state = leadwatch.jev_state(s, msgs, notes=False)
+    assert "NEW POSTS to sort:" in state and "Trimmed AAA" in state and "lol" in state
+    assert state.index("NEW POSTS") < state.index("Trimmed AAA") < state.index("lol")
+    sent = {}
+
+    class Resp:
+        status_code, text, headers = 200, "{}", {}
+        def raise_for_status(self): pass
+        def json(self): return {"answers": {"category": {"choice": "trade", "probabilities": {"trade": 0.9}}}}
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    monkeypatch.setattr(httpx, "post", lambda url, json, **kw: sent.update(json) or Resp())
+    leadwatch.classify_jev(s, msgs, notes=False)
+    assert "Trimmed AAA" in sent["state"]

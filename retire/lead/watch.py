@@ -419,8 +419,8 @@ def jev_state(settings: Settings, msgs: list[dict], now: datetime | None = None,
     now = now or datetime.now(timezone.utc)
     first = min((m["time"] for m in msgs if m.get("time")), default=None)
     before = datetime.fromisoformat(first.replace("Z", "+00:00")) if first else now
-    days = int(history_days or c.get("jev_history_days", 180))
     c = cfg(settings)
+    days = int(history_days or c.get("jev_history_days", 180))
     name = c["display_name"]
     chans = ", ".join(f"#{k}" for k in c["channels"]) or "its channels"
     parts = [f"{name} is a portfolio manager posting in his trading Discord ({chans})."]
