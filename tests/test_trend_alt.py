@@ -1,8 +1,8 @@
-"""Alternative trend methods (retire/trend_alt.py) on synthetic prices."""
+"""Alternative trend methods (research/trend_alt.py) on synthetic prices."""
 import numpy as np
 import pandas as pd
 
-from retire import trend_alt as ta
+from research import trend_alt as ta
 
 
 def _closes(path_a, path_spy):

@@ -19,8 +19,8 @@ import math
 import numpy as np
 import pandas as pd
 
-from .signals import strength
-from .trend_alt import ETF_UNIVERSE, load_closes
+from retire.signals import strength
+from research.trend_alt import ETF_UNIVERSE, load_closes
 
 
 def frame(closes: pd.DataFrame, tickers: list[str]) -> pd.DataFrame:
@@ -56,15 +56,15 @@ def report(d: pd.DataFrame) -> dict:
 
 
 def main(argv=None):
-    from .config import load_settings
-    from .portfolio import combined_holdings
-    p = argparse.ArgumentParser(prog="python -m retire.signal_backtest", description=__doc__.split("\n")[0])
+    from retire.config import load_settings
+    from retire.portfolio import combined_holdings
+    p = argparse.ArgumentParser(prog="python -m research.signal_backtest", description=__doc__.split("\n")[0])
     p.add_argument("--db", help="price database, e.g. data/trend_2000.db")
     p.add_argument("--universe", choices=["holdings", "etfs"], default="holdings")
     a = p.parse_args(argv)
     if a.db:
         from pathlib import Path
-        from . import db
+        from retire import db
         db.DB_PATH = Path(a.db).resolve()
     closes = load_closes()
     tickers = [t for t in (ETF_UNIVERSE if a.universe == "etfs" else combined_holdings(load_settings())) if t in closes]

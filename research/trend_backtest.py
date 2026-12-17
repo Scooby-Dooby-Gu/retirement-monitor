@@ -1,10 +1,10 @@
 """Backtests and a today's-signals report for the trend methods in retire/trend.py. Research only: nothing here
 changes live alerts or emails.
 
-    python -m retire.trend_backtest today                      # each holding's trend state right now
-    python -m retire.trend_backtest portfolio                  # monthly portfolio simulation, every method
-    python -m retire.trend_backtest alerts --db data/eval_<name>.db   # the same alerts the model backtest used
-    python -m retire.trend_backtest portfolio --fetch-start 2015-01-01   # download longer history first (Mac)
+    python -m research.trend_backtest today                      # each holding's trend state right now
+    python -m research.trend_backtest portfolio                  # monthly portfolio simulation, every method
+    python -m research.trend_backtest alerts --db data/eval_<name>.db   # the same alerts the model backtest used
+    python -m research.trend_backtest portfolio --fetch-start 2015-01-01   # download longer history first (Mac)
 
 Portfolio simulation (`portfolio`):
   - Universe: today's holdings that have prices. Base weights are EQUAL (not today's dollar weights, which
@@ -30,9 +30,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from . import analytics, backtest, db, trend
-from .config import OUT_DIR, load_settings
-from .portfolio import combined_holdings
+from retire import analytics, backtest, db
+from research import trend
+from retire.config import OUT_DIR, load_settings
+from retire.portfolio import combined_holdings
 
 HORIZON = 20
 
@@ -272,7 +273,7 @@ def _out(name: str) -> Path:
 
 
 def main(argv: list[str] | None = None) -> None:
-    p = argparse.ArgumentParser(prog="python -m retire.trend_backtest", description=__doc__.split("\n")[0])
+    p = argparse.ArgumentParser(prog="python -m research.trend_backtest", description=__doc__.split("\n")[0])
     p.add_argument("cmd", choices=["today", "portfolio", "alerts"])
     p.add_argument("--db", help="use another database, e.g. data/eval_<name>.db")
     p.add_argument("--start", default=None, help="portfolio simulation start (default: first date with 12 months of data)")

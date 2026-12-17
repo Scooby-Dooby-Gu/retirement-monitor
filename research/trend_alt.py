@@ -61,9 +61,9 @@ Simulation: daily, dividend-adjusted closes; signals use closes up to and includ
 same close; `cost_bps` per side; uninvested money earns the actual 13-week T-bill yield (^IRX) when it is in
 the database, else `rf_annual`.
 
-    python -m retire.trend_alt --db data/trend_2000.db --start 2000-01-03
-    python -m retire.trend_alt --db data/trend_2000.db --start 2000-01-03 --universe etfs
-    python -m retire.trend_alt --db data/trend_2000.db --periods     # the standard sub-periods too
+    python -m research.trend_alt --db data/trend_2000.db --start 2000-01-03
+    python -m research.trend_alt --db data/trend_2000.db --start 2000-01-03 --universe etfs
+    python -m research.trend_alt --db data/trend_2000.db --periods     # the standard sub-periods too
 """
 from __future__ import annotations
 
@@ -74,7 +74,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from . import analytics, db, trend
+from retire import analytics, db
+from research import trend
 
 TD_YEAR = 252
 
@@ -350,9 +351,9 @@ PERIODS = [("2000-01-03", "2002-12-31", "dot-com bust"), ("2003-01-02", "2007-10
 
 
 def main(argv=None):
-    from .config import OUT_DIR, load_settings
-    from .portfolio import combined_holdings
-    p = argparse.ArgumentParser(prog="python -m retire.trend_alt", description=__doc__.split("\n")[0])
+    from retire.config import OUT_DIR, load_settings
+    from retire.portfolio import combined_holdings
+    p = argparse.ArgumentParser(prog="python -m research.trend_alt", description=__doc__.split("\n")[0])
     p.add_argument("--db")
     p.add_argument("--start", default="2000-01-03")
     p.add_argument("--end")

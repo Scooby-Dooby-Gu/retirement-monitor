@@ -42,7 +42,6 @@ All signals use closes up to and including the signal date, and trades happen at
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd

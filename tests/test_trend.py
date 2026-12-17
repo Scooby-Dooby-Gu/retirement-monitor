@@ -1,8 +1,8 @@
-"""Trend-following research signals (retire/trend.py) and their backtests."""
+"""Trend-following research signals (research/trend.py) and their backtests."""
 import numpy as np
 import pandas as pd
 
-from retire import trend, trend_backtest
+from research import trend, trend_backtest
 
 
 def _px(daily, n=400, start=100.0):

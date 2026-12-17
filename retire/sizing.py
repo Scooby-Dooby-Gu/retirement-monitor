@@ -15,7 +15,7 @@ never from the model. Each method answers "how many shares of this holding shoul
   var_limit           sell until the portfolio's 1-day 95% VaR is back under the limit
   vol_spike           sell until the portfolio's recent volatility (exponentially weighted, 20-day half-life) is
                       back down to its own past-year volatility: trims only when risk has jumped (Harvey et al.
-                      2018; Moreira & Muir 2017; tested in retire/vol_backtest.py as rel_ewma20)
+                      2018; Moreira & Muir 2017; tested in research/vol_backtest.py as rel_ewma20)
   tolerance_band      sell back to a target weight you set, once it drifts past a relative band (default 20%)
   scale_out_N         sell a fixed fraction (1/4, 1/3, 1/2): staged exits when the direction is unclear
   exit                sell everything

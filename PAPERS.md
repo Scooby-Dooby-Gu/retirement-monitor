@@ -189,7 +189,7 @@ Time-series momentum is prone to bad bets right after a trend turns (as in the 2
 
 A few-shot deep-learning trend model raised the Sharpe ratio 18.9% over a neural forecaster and about 10-fold over plain time-series momentum on futures in 2018-2023. Machine learning research; not used by our rules.
 
-### Our own research: Momentum and trend-following, review of the sell rule (2026-12-12), backtest 2000-2026 on today's 29 holdings, retire/trend_alt.py and retire/trend_backtest.py.
+### Our own research: Momentum and trend-following, review of the sell rule (2026-12-12), backtest 2000-2026 on today's 29 holdings, research/trend_alt.py and research/trend_backtest.py.
 
 [paper](https://claude.ai/artifact/8iNbsEUoxcartteg9C9StG) · id `our_momentum_review_2026` · cited in the brief
 

@@ -7,7 +7,7 @@
                after a trend turns. Proxy: the 1-month return disagrees in sign with the 12-month return.
                (The paper's own changepoint model is a Gaussian-process detector, not used here.)
 
-The checks on our own holdings are in retire/signal_backtest.py.
+The checks on our own holdings are in research/signal_backtest.py.
 """
 from __future__ import annotations
 

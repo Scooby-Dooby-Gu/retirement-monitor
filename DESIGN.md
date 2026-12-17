@@ -806,8 +806,8 @@ Kelly sizing was left out: it needs an expected return, and Opus's probabilities
 Kelly sizes mostly noise. Example (TEAM, Nov 6 alert, 100 shares): risk_budget 12, scale_out_25 25,
 scale_out_33 33, inverse_volatility 44, scale_out_50 50; cap_to_limit, sector_cap and var_limit 0 (not breached).
 
-Methods from the papers were tested before being offered (`python -m retire.vol_backtest --db data/trend_2000.db
---periods`, `python -m retire.signal_backtest --db data/trend_2000.db`). Measuring volatility faster or from down days
+Methods from the papers were tested before being offered (`python -m research.vol_backtest --db data/trend_2000.db
+--periods`, `python -m research.signal_backtest --db data/trend_2000.db`). Measuring volatility faster or from down days
 only landed close to the 252-day standard deviation (Sharpe 0.68-0.69 on the holdings since 2001); the sample is too
 small to rank them, so all three are offered. Scaling the whole book by recent over past-year volatility helped
 (Sharpe 0.75 vs 0.72, worst drop -52.5% vs -63.4%): `vol_spike`. The agent's `trend_signals` tool (`signals.py`)

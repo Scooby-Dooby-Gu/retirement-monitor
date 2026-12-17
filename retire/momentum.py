@@ -2,7 +2,7 @@
 provider "rule"). SELL a drop when the price is below its 50-day average; otherwise HOLD. Pure arithmetic.
 
 decide.build_context supplies `ma50` (average of the 50 closes before the alert day) and `price` (the alert
-price). Alternatives from the trend research live in trend.py and trend_backtest.py.
+price). Alternatives from the trend research live in research/trend.py and research/trend_backtest.py.
 """
 from __future__ import annotations
 

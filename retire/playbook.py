@@ -8,7 +8,7 @@ version for the decision models (BRIEF_VERSION).
 """
 from __future__ import annotations
 
-BRIEF_VERSION = "b4"
+BRIEF_VERSION = "b5"   # b5: same advice as b4; backtest paths now point at research/
 
 TRENDS = """\
 REFERENCE: WHAT THE RESEARCH AND OUR BACKTESTS SAY (background for your judgment, not a rule)
@@ -37,7 +37,7 @@ month's move rose with s but flattened past about 0.9, hence the saturated value
 spot where 12-month trend rules make their bad bets [wood_2021]. On our 29 holdings since 2001 (about 5,500 \
 overlapping stock-months, a small sample) neither reading separated good months from bad: stocks with s \
 below -2 rose 3.7% the next month on average vs about 2% elsewhere, and the 12-month trend did no worse after \
-a turn [backtest: retire/signal_backtest.py]. Weigh them as one input among several, not as a verdict.
+a turn [backtest: research/signal_backtest.py]. Weigh them as one input among several, not as a verdict.
 
 The live 50-day alert rule (shown in every alert email)
 - What: SELL when an alert is a drop and the price is already below its 50-day average; otherwise HOLD. A \
@@ -95,14 +95,14 @@ losses most [harvey_2018]. Downside counts only down days; scaling by downside v
 volatility, because downside volatility also predicts lower returns: that timing gain was positive for eight of \
 nine equity factors and 71 of 94 anomalies, vs two and 42 with total volatility [wang_yan_2021]. On our holdings since 2001 all three versions landed close together (Sharpe 0.68-0.69 vs \
 0.72 for equal weights; fast traded about twice as much), a sample too small to rank them [backtest: \
-retire/vol_backtest.py]. Fast suits a sudden jump in one stock's swings; downside suits a stock that falls \
+research/vol_backtest.py]. Fast suits a sudden jump in one stock's swings; downside suits a stock that falls \
 harder than it rises [code].
 - vol_spike: sell until the portfolio's recent volatility (20-day half-life, the speed Harvey uses for \
 equities [harvey_2018]) is back down to its own past-year level; 0 shares when risk has not jumped [code]. \
 Scaling exposure down when recent volatility is high is the volatility-managed portfolio, capped at no \
 leverage [moreira_muir_2017]. Applied monthly to an equal-weight book of our holdings since 2001: 19.5% a year \
 vs 19.9% fully invested, Sharpe 0.75 vs 0.72, worst drop -52.5% vs -63.4%, about 94% invested on average \
-[backtest: retire/vol_backtest.py]. It helped most in 2008 (worst drop -52% vs -63%) and least in the 2022 bear \
+[backtest: research/vol_backtest.py]. It helped most in 2008 (worst drop -52% vs -63%) and least in the 2022 bear \
 (-39% vs -44%) [backtest]. Failure modes: after a one-day shock it sells into the bounce, and it cuts the whole \
 book's risk by selling only this holding [code].
 - risk_budget: sell until the holding carries at most 25% of the portfolio's total risk (its share of \

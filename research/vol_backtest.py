@@ -30,8 +30,7 @@ import math
 import numpy as np
 import pandas as pd
 
-from . import db  # noqa: F401
-from .trend_alt import ETF_UNIVERSE, TD_YEAR, cash_returns, load_closes, stats
+from research.trend_alt import ETF_UNIVERSE, TD_YEAR, cash_returns, load_closes, stats
 
 ESTIMATORS = ["std252", "ewma20", "down252", "down21"]
 COST_BPS = 5.0          # one-way trading cost per unit of turnover
@@ -121,9 +120,9 @@ PERIODS = [("2007-10-10", "2009-12-31", "GFC"), ("2020-01-02", "2020-12-31", "CO
 
 
 def main(argv=None):
-    from .config import OUT_DIR, load_settings
-    from .portfolio import combined_holdings
-    p = argparse.ArgumentParser(prog="python -m retire.vol_backtest", description=__doc__.split("\n")[0])
+    from retire.config import OUT_DIR, load_settings
+    from retire.portfolio import combined_holdings
+    p = argparse.ArgumentParser(prog="python -m research.vol_backtest", description=__doc__.split("\n")[0])
     p.add_argument("--db", help="price database, e.g. data/trend_2000.db for history from 2000")
     p.add_argument("--start", default="2001-01-02")
     p.add_argument("--end")
@@ -132,7 +131,7 @@ def main(argv=None):
     a = p.parse_args(argv)
     if a.db:
         from pathlib import Path
-        from . import db
+        from retire import db
         db.DB_PATH = Path(a.db).resolve()
     closes = load_closes()
     tickers = [t for t in (ETF_UNIVERSE if a.universe == "etfs" else combined_holdings(load_settings())) if t in closes]
