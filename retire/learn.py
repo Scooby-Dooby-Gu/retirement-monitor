@@ -9,15 +9,13 @@ or two-sentence lesson about it (cheap: low effort, a few hundred tokens). The a
 """
 from __future__ import annotations
 
-import contextlib
 import json
 import logging
-import time
 
 import pandas as pd
 
-from . import db, llmlog, news_prior, usage
-from .config import Settings, env
+from . import db, news_prior, providers
+from .config import Settings
 
 log = logging.getLogger(__name__)
 
@@ -91,12 +89,10 @@ def write_lessons(settings: Settings, client=None, limit: int = 10) -> int:
         todo = [(r, db.scores_for(conn, r["id"])) for r in todo]
     if not todo:
         return 0
-    if client is None:
-        if not env("ANTHROPIC_API_KEY"):
-            log.info("no ANTHROPIC_API_KEY; skipping lessons")
-            return 0
-        import anthropic
-        client = anthropic.Anthropic(api_key=env("ANTHROPIC_API_KEY"), timeout=120)
+    if client is None and not providers.has_key("anthropic"):
+        log.info("no ANTHROPIC_API_KEY; skipping lessons")
+        return 0
+    client = providers.anthropic_client(120, client)
     ag = settings.raw.get("agent") or {}
     # Lessons are written by Claude; when the agent runs on another provider, `agent.lesson_model` (default Opus).
     model = ag.get("lesson_model") or (ag.get("model", "claude-opus-5-5")
@@ -104,21 +100,11 @@ def write_lessons(settings: Settings, client=None, limit: int = 10) -> int:
     n = 0
     for r, scores in todo:
         try:
-            t0 = time.monotonic()
-            body = dict(model=model, max_tokens=4000, system=LESSON_SYSTEM, thinking={"type": "adaptive"},
-                        output_config={"effort": "low", "format": {"type": "json_schema", "schema": LESSON_SCHEMA}},
-                        messages=[{"role": "user", "content": _lesson_prompt(r, scores)}])
-            with llmlog.call("anthropic", model, "lesson", system=LESSON_SYSTEM, prompt=body["messages"][0]["content"],
-                             request=body, ref=f"lesson:{r['id']}", alert_id=r["alert_id"], ticker=r["ticker"],
-                             settings={"effort": "low", "max_tokens": 4000, "thinking": "adaptive"}) as lc:
-                resp = client.messages.create(**body)
-                with contextlib.suppress(Exception):  # a test double may not look like an SDK response
-                    lc.anthropic(resp)
-            usage.record(resp.model, resp.usage, "lesson", ref=f"lesson:{r['id']}", alert_id=r["alert_id"],
-                         seconds=round(time.monotonic() - t0, 1))
-            if resp.stop_reason != "end_turn":
-                raise RuntimeError(f"stop_reason {resp.stop_reason}")
-            text = next((b.text for b in resp.content if b.type == "text"), "")
+            reply = providers.anthropic_message(
+                model=model, system=LESSON_SYSTEM, content=_lesson_prompt(r, scores), purpose="lesson", effort="low",
+                max_tokens=4000, schema=LESSON_SCHEMA, client=client, require_end_turn=True, ref=f"lesson:{r['id']}",
+                alert_id=r["alert_id"], ticker=r["ticker"])
+            text = reply.text
             lesson = json.loads(text)["lesson"].strip()
             with db.connect() as conn:
                 db.save_lesson(conn, r["id"], r["ticker"], lesson[:600])

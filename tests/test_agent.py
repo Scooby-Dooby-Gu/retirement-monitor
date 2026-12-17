@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from retire import agent, config, db, escalate, jobs, learn, notify, review, usage
+from retire import agent, config, db, escalate, jobs, learn, llmlog, notify, review, usage
 from retire.detector import Move
 
 
@@ -14,7 +14,7 @@ from retire.detector import Move
 def tmpdb(tmp_path, monkeypatch):
     monkeypatch.setattr(db, "DB_PATH", tmp_path / "t.db")
     monkeypatch.setattr(notify, "OUT_DIR", tmp_path)
-    usage.configure({})
+    llmlog.configure({})
     return tmp_path
 
 
@@ -74,37 +74,47 @@ class FakeClient:
 
 # ---------------------------------------------------------------- usage
 
+def _log_opus(purpose, ref):
+    """One logged Opus call with USAGE tokens, as providers.anthropic_message would write it."""
+    with llmlog.call("anthropic", "claude-opus-5-5", purpose, ref=ref) as lc:
+        lc.anthropic(NS(model="claude-opus-5-5", content=[], stop_reason="end_turn", usage=dict(USAGE)))
+    return lc.rec["cost_usd"]
+
+
 def test_cost_uses_all_four_token_buckets(tmpdb):
-    t = usage.tokens(USAGE)
+    t = llmlog.anthropic_tokens(USAGE)
     assert t == {"input_tokens": 1000, "output_tokens": 500, "cache_write_5m": 2000, "cache_write_1h": 0,
                  "cache_read_tokens": 10000}
     # 1000*4 + 500*20 + 2000*5 + 10000*0.2 = 26,000 per million
-    assert usage.cost("claude-opus-5-5", t) == pytest.approx(0.026)
-    usage.configure({"anthropic_pricing": {"claude-opus-5-5": {"input": 1, "output": 1, "cache_read": 0}}})
-    assert usage.cost("claude-opus-5-5", t) == pytest.approx((1000 + 500 + 2000 * 1.25) / 1e6)
+    assert llmlog.anthropic_cost("claude-opus-5-5", t) == pytest.approx(0.026)
+    llmlog.configure({"anthropic_pricing": {"claude-opus-5-5": {"input": 1, "output": 1, "cache_read": 0}}})
+    assert llmlog.anthropic_cost("claude-opus-5-5", t) == pytest.approx((1000 + 500 + 2000 * 1.25) / 1e6)
 
 
-def test_usage_record_dedupes_and_sums(tmpdb):
-    assert usage.record("claude-opus-5-5", USAGE, "agent", ref="agent:1:turn1") == pytest.approx(0.026)
-    usage.record("claude-opus-5-5", USAGE, "agent", ref="agent:1:turn1")          # same ref: not counted twice
-    usage.record("claude-opus-5-5", USAGE, "lesson", ref="lesson:9")
+def test_usage_totals_come_from_the_call_log(tmpdb):
+    assert _log_opus("agent", "agent:1:turn1") == pytest.approx(0.026)
+    _log_opus("agent", "agent:1:turn2")
+    _log_opus("lesson", "lesson:9")
+    with llmlog.call("local", "gemma", "triage") as lc:      # the local model is free and not counted
+        lc.rec |= {"cost_usd": 0.0, "cost_source": "local"}
     t = usage.totals()
-    assert t["calls"] == 2 and t["cost_usd"] == pytest.approx(0.052) and t["agent_runs"] == 1
+    assert t["calls"] == 3 and t["cost_usd"] == pytest.approx(0.078) and t["agent_runs"] == 1
     assert set(t["by_purpose"]) == {"agent", "lesson"}
     line = usage.summary_line(days=7)
-    assert "2 calls" in line and "$0.05" in line and "1 deeper review" in line
+    assert "3 calls" in line and "$0.08" in line and "1 deeper review" in line
+    assert usage.by_month()[0]["n"] == 3
 
 
-def test_past_decisions_are_imported_from_saved_responses(tmpdb):
+def test_old_api_usage_rows_are_imported_once(tmpdb):
     with db.connect() as conn:
-        aid = db.save_alert(conn, "2026-11-05", "AAA", -9, -8, -5, True, None)
-        db.save_decision(conn, {"alert_id": aid, "model": "opus", "model_id": "claude-opus-5-5", "decision": "SELL",
-                                "p_sell": 0.6, "mode": "backfill", "raw": json.dumps({"usage": USAGE})})
-        db.save_decision(conn, {"alert_id": aid, "model": "jev", "model_id": "typesafe/jev-1.14", "decision": "HOLD",
-                                "p_sell": 0.4, "mode": "backfill", "raw": "{}"})
-    assert usage.sync_decisions() == 1
-    assert usage.sync_decisions() == 0
-    assert usage.totals()["by_purpose"]["decision"]["calls"] == 1
+        conn.execute("INSERT INTO api_usage(created_at, model_id, purpose, ref, input_tokens, output_tokens, cost_usd)"
+                     " VALUES ('2026-12-01T10:00:00', 'claude-opus-5-5', 'agent', 'agent:1:turn1', 10, 5, 0.5)")
+        conn.execute("INSERT INTO api_usage(created_at, model_id, purpose, ref, input_tokens, output_tokens, cost_usd)"
+                     " VALUES ('2026-12-01T10:00:00', 'claude-opus-5-5', 'decision', 'decision:1', 10, 5, 0.5)")
+    _log_opus("agent", "agent:2:turn1")         # the log starts today: later api_usage rows were double-kept
+    assert llmlog.backfill_api_usage([db.DB_PATH]) == 1     # decisions come from backfill_decisions instead
+    assert llmlog.backfill_api_usage([db.DB_PATH]) == 0
+    assert usage.totals(month="2026-12")["cost_usd"] >= 0.5
 
 
 # ---------------------------------------------------------------- escalation rules
@@ -130,8 +140,8 @@ def test_budget_block(tmpdb):
     with db.connect() as conn:
         db.save_escalation(conn, "alert", 1, ["x"], "ran")
     assert "daily cap" in escalate.budget_block(s)
-    usage.record("claude-opus-5-5", USAGE, "agent", ref="a:1")
-    usage.record("claude-opus-5-5", USAGE, "agent", ref="a:2")
+    _log_opus("agent", "a:1")
+    _log_opus("agent", "a:2")
     assert "monthly AI budget" in escalate.budget_block(s)
 
 
@@ -187,7 +197,7 @@ def test_agent_investigates_then_submits_plan(tmpdb):
     with db.connect() as conn:
         plan = db.get_plan(conn, out["plan_id"])
         dec = db.decisions_for(conn, alert["id"])["opus_agent"]
-        u = conn.execute("SELECT purpose, ref, alert_id FROM api_usage").fetchall()
+    u = [r for r in llmlog.recent(20) if r["purpose"] == "agent"]
     assert plan["status"] == "pending" and plan["decision"] == "TRIM"
     # The agent's own call is recorded (TRIM, not a SELL reconstructed from p_lower), with the share it sells.
     assert dec["decision"] == "TRIM" and dec["p_sell"] == 0.62
@@ -263,7 +273,7 @@ def test_scores_and_lessons(tmpdb):
     assert fake.sent[0]["output_config"]["effort"] == "low"
     with db.connect() as conn:
         assert db.recent_lessons(conn)[0]["text"] == "Guidance cuts tend to linger."
-        assert conn.execute("SELECT purpose FROM api_usage").fetchone()["purpose"] == "lesson"
+    assert usage.totals()["by_purpose"]["lesson"]["calls"] == 1
     box = agent.Toolbox(s, closes)
     pc = box.past_calls("AAA")
     assert pc["lessons"][0]["lesson"].startswith("Guidance") and "right_after_20d" in pc["calls"][0]

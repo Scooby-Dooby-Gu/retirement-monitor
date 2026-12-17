@@ -1,7 +1,7 @@
 """News vs no-news base rate (retire/news_prior.py): the rule, logging, backfill, scoring, the Opus brief."""
 import pytest
 
-from retire import agent, db, learn, news_prior, notify, usage
+from retire import agent, db, learn, llmlog, news_prior, notify, usage
 
 from test_agent import ANSWER, FakeClient, _alert, _block, _closes, _settings
 
@@ -10,7 +10,7 @@ from test_agent import ANSWER, FakeClient, _alert, _block, _closes, _settings
 def tmpdb(tmp_path, monkeypatch):
     monkeypatch.setattr(db, "DB_PATH", tmp_path / "t.db")
     monkeypatch.setattr(notify, "OUT_DIR", tmp_path)
-    usage.configure({})
+    llmlog.configure({})
     return tmp_path
 
 

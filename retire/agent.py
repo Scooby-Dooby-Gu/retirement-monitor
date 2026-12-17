@@ -5,24 +5,22 @@ portfolio's risk numbers, and its own past calls with their outcomes and lessons
 `submit_answer` with SELL / TRIM / HOLD, a probability, its reasons and a step-by-step plan.
 
 Nothing is ever traded. The plan is saved as `pending` and emailed; the owners approve or reject it with
-`retire plans approve|reject N`. Every API turn is logged with its tokens and cost (usage.py).
+`retire plans approve|reject N`. Every API turn is logged with its tokens and cost (llmlog.py).
 
 Privacy: account owners are sent as "Account A/B", never by name. Position sizes and holdings are sent.
 """
 from __future__ import annotations
 
-import contextlib
 import json
 import logging
 import math
 import time
 from typing import Literal
 
-import httpx
 import pandas as pd
 from pydantic import BaseModel, Field, ValidationError
 
-from . import analytics, db, decide, escalate, llmlog, news, news_prior, owners, papers, playbook, signals, sizing, usage
+from . import analytics, db, decide, escalate, llmlog, news, news_prior, owners, papers, playbook, providers, signals, sizing
 from .config import Settings, env
 from .portfolio import combined_holdings
 
@@ -425,9 +423,6 @@ def weekly_brief(review: dict, reasons: list[str]) -> str:
 # The loop
 # --------------------------------------------------------------------------------------------
 
-OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-
-
 def label(settings: Settings) -> str:
     """The agent's name in `decisions` and the backtest: opus_agent for Claude, agent_<model> for any other."""
     c = cfg(settings)
@@ -457,18 +452,13 @@ class _AnthropicChat:
     provider = "anthropic"
 
     def __init__(self, c: dict, client):
-        if client is None:
-            if not env("ANTHROPIC_API_KEY"):
-                raise RuntimeError("ANTHROPIC_API_KEY is not set in .env")
-            import anthropic
-            client = anthropic.Anthropic(api_key=env("ANTHROPIC_API_KEY"), timeout=c["timeout_seconds"])
-        self.c, self.client, self.messages = c, client, []
+        self.c, self.client, self.messages = c, providers.anthropic_client(c["timeout_seconds"], client), []
 
     def start(self, brief: str) -> None:
         self.messages = [{"role": "user", "content": brief}]
 
     def turn(self, n: int, ref: str, alert_id, tool_calls) -> tuple[list, float]:
-        c, t0 = self.c, time.monotonic()
+        c = self.c
         system = system_prompt(c)
         body = dict(model=c["model"], max_tokens=16000, system=system, tools=TOOLS, messages=self.messages,
                     thinking={"type": "adaptive"}, output_config={"effort": c["effort"]},
@@ -478,10 +468,8 @@ class _AnthropicChat:
                          settings={"effort": c["effort"], "max_tokens": 16000, "thinking": "adaptive", "turn": n,
                                    "tool_calls": tool_calls}) as lc:
             resp = self.client.messages.create(**body)
-            with contextlib.suppress(Exception):  # a test double may not look like an SDK response
-                lc.anthropic(resp)
-        cost = usage.record(resp.model, resp.usage, "agent", ref=ref, alert_id=alert_id,
-                            seconds=round(time.monotonic() - t0, 1))
+            lc.anthropic(resp)
+        cost = float(lc.rec.get("cost_usd") or 0.0)
         if resp.stop_reason == "refusal":
             raise RuntimeError(f"Opus declined: {getattr(resp, 'stop_details', None)}")
         if resp.stop_reason == "max_tokens":
@@ -505,9 +493,9 @@ class _OpenRouterChat:
     provider = "openrouter_chat"
 
     def __init__(self, c: dict, client):
-        if client is None and not env("OPENROUTER_API_KEY"):
-            raise RuntimeError("OPENROUTER_API_KEY is not set in .env")
-        self.c, self.http, self.messages = c, client or httpx, []
+        if client is None:
+            providers.require_key(self.provider)
+        self.c, self.http, self.messages = c, client, []
         self.tools = [{"type": "function", "function": {"name": t["name"], "description": t["description"],
                                                         "parameters": t["input_schema"]}} for t in TOOLS]
 
@@ -515,7 +503,7 @@ class _OpenRouterChat:
         self.messages = [{"role": "system", "content": system_prompt(self.c)}, {"role": "user", "content": brief}]
 
     def turn(self, n: int, ref: str, alert_id, tool_calls) -> tuple[list, float]:
-        c, t0 = self.c, time.monotonic()
+        c = self.c
         reasoning = {"effort": c["effort"]}
         max_tokens = int(c.get("max_tokens", 16000))
         # One session per investigation: OpenRouter then keeps every turn on the same upstream provider, so
@@ -523,19 +511,13 @@ class _OpenRouterChat:
         session = ref.rsplit(":turn", 1)[0][:256]
         body = {"model": c["model"], "max_tokens": max_tokens, "reasoning": reasoning, "usage": {"include": True},
                 "session_id": session, "tools": self.tools, "tool_choice": "auto", "messages": self.messages}
-        with llmlog.call("openrouter_chat", c["model"], "agent", system=self.messages[0]["content"], prompt=self.messages[-1].get("content"),
-                         request=body | {"tools": [t["name"] for t in TOOLS]}, ref=ref, alert_id=alert_id,
-                         settings={**reasoning, "max_tokens": max_tokens, "turn": n, "tool_calls": tool_calls}) as lc:
-            r = self.http.post(OPENROUTER_URL, json=body, timeout=c["timeout_seconds"],
-                               headers={"Authorization": f"Bearer {env('OPENROUTER_API_KEY')}"})
-            lc.http(r)
-            r.raise_for_status()
-            data = r.json()
-            lc.openai_chat(data)
+        data, cost = providers.openrouter_chat(
+            body, purpose="agent", timeout=c["timeout_seconds"], http=self.http, system=self.messages[0]["content"],
+            prompt=self.messages[-1].get("content"), log_request=body | {"tools": [t["name"] for t in TOOLS]},
+            ref=ref, alert_id=alert_id, settings={**reasoning, "max_tokens": max_tokens, "turn": n,
+                                                  "tool_calls": tool_calls})
         if data.get("error"):
             raise RuntimeError(f"{c['model']} error: {data['error']}")
-        cost = usage.record_usd(data.get("model") or c["model"], data.get("usage") or {}, "agent", ref=ref,
-                                alert_id=alert_id, seconds=round(time.monotonic() - t0, 1))
         ch = (data.get("choices") or [{}])[0]
         msg = ch.get("message") or {}
         calls = msg.get("tool_calls") or []
@@ -569,7 +551,6 @@ class _OpenRouterChat:
         self.messages.append({"role": "user", "content": text})
 
 
-GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta"
 _GEMINI_CACHES: dict[str, tuple[str | None, float]] = {}   # prefix hash -> (cachedContents name or None, expiry)
 
 
@@ -584,19 +565,15 @@ class _GeminiChat:
     function calls. `client` is anything with httpx's post() (a test double in tests)."""
 
     provider = "gemini"
-    RETRY_STATUS = (429, 500, 502, 503, 504)
 
     def __init__(self, c: dict, client):
-        if client is None and not env("GEMINI_API_KEY"):
-            raise RuntimeError("GEMINI_API_KEY is not set in .env")
-        self.c, self.http, self.contents = c, client or httpx, []
+        if client is None:
+            providers.require_key(self.provider)
+        self.c, self.http, self.contents = c, client, []
         self.model = c["model"].split("/")[-1]          # accept google/gemini-4-neon too
         self.system = {"parts": [{"text": system_prompt(c)}]}
         self.tools = [{"functionDeclarations": [{"name": t["name"], "description": t["description"],
                                                  "parametersJsonSchema": t["input_schema"]} for t in TOOLS]}]
-
-    def _headers(self) -> dict:
-        return {"x-goog-api-key": env("GEMINI_API_KEY") or "", "Content-Type": "application/json"}
 
     def _cached_prefix(self) -> str | None:
         """Name of an explicit cache for the static prefix, or None to rely on implicit caching."""
@@ -611,15 +588,9 @@ class _GeminiChat:
         body = {"model": f"models/{self.model}", "systemInstruction": self.system, "tools": self.tools,
                 "toolConfig": {"functionCallingConfig": {"mode": "AUTO"}}, "ttl": f"{ttl}s"}
         try:
-            with llmlog.call("gemini", self.model, "agent_cache", request=body | {"tools": [t["name"] for t in TOOLS]},
-                             settings={"ttl_seconds": ttl}) as lc:
-                r = self.http.post(f"{GEMINI_URL}/cachedContents", json=body, headers=self._headers(),
-                                   timeout=self.c["timeout_seconds"])
-                lc.http(r)
-                r.raise_for_status()
-                data = r.json()
-                lc.rec["response_json"] = llmlog._dumps(data)
-                lc.rec["cache_write_tokens"] = (data.get("usageMetadata") or {}).get("totalTokenCount")
+            data = providers.gemini_cache(self.model, body, timeout=self.c["timeout_seconds"], http=self.http,
+                                          log_request=body | {"tools": [t["name"] for t in TOOLS]},
+                                          settings={"ttl_seconds": ttl})
             name = data["name"]
             log.info("Gemini explicit cache %s for %ss", name, ttl)
             _GEMINI_CACHES[key] = (name, time.time() + ttl)
@@ -633,7 +604,7 @@ class _GeminiChat:
         self.contents = [{"role": "user", "parts": [{"text": brief}]}]
 
     def turn(self, n: int, ref: str, alert_id, tool_calls) -> tuple[list, float]:
-        c, t0 = self.c, time.monotonic()
+        c = self.c
         max_tokens = int(c.get("max_tokens", 16000))
         gen = {"maxOutputTokens": max_tokens, "thinkingConfig": {"thinkingLevel": c["effort"]}}
         cache = self._cached_prefix()
@@ -641,31 +612,12 @@ class _GeminiChat:
                 {"systemInstruction": self.system, "tools": self.tools,
                  "toolConfig": {"functionCallingConfig": {"mode": "AUTO"}}})
         body |= {"contents": self.contents, "generationConfig": gen}
-        settings = {"effort": c["effort"], "max_tokens": max_tokens, "turn": n, "tool_calls": tool_calls,
-                    "cache": "explicit" if cache else "implicit"}
-        url = f"{GEMINI_URL}/models/{self.model}:generateContent"
-        for attempt in range(1, 4):
-            with llmlog.call("gemini", self.model, "agent", system=self.system["parts"][0]["text"],
-                             prompt=self.contents[-1]["parts"], ref=ref, alert_id=alert_id,
-                             request={k: v for k, v in body.items() if k != "tools"} | {"tools": [t["name"] for t in TOOLS]},
-                             settings=settings | {"attempt": attempt}) as lc:
-                r = self.http.post(url, json=body, headers=self._headers(), timeout=c["timeout_seconds"])
-                lc.http(r)
-                if r.status_code in self.RETRY_STATUS and attempt < 3:
-                    lc.fail(f"HTTP {r.status_code}; retrying")
-                else:
-                    r.raise_for_status()
-                    data = r.json()
-                    lc.gemini(data)
-                    cost = lc.rec.get("cost_usd") or 0.0
-                    break
-            time.sleep(2 ** attempt)
-        u = data.get("usageMetadata") or {}
-        cached = u.get("cachedContentTokenCount") or 0
-        usage.record_tokens(data.get("modelVersion") or self.model, "agent", ref=ref, alert_id=alert_id,
-                            input_tokens=(u.get("promptTokenCount") or 0) - cached, cache_read_tokens=cached,
-                            output_tokens=(u.get("candidatesTokenCount") or 0) + (u.get("thoughtsTokenCount") or 0),
-                            cost_usd=cost, seconds=round(time.monotonic() - t0, 1))
+        data, cost = providers.gemini_generate(
+            self.model, body, purpose="agent", timeout=c["timeout_seconds"], http=self.http, attempts=3,
+            system=self.system["parts"][0]["text"], prompt=self.contents[-1]["parts"], ref=ref, alert_id=alert_id,
+            log_request={k: v for k, v in body.items() if k != "tools"} | {"tools": [t["name"] for t in TOOLS]},
+            settings={"effort": c["effort"], "max_tokens": max_tokens, "turn": n, "tool_calls": tool_calls,
+                      "cache": "explicit" if cache else "implicit"})
         if not data.get("candidates"):
             raise RuntimeError(f"{self.model} returned no answer: {(data.get('promptFeedback') or {})}")
         cand = data["candidates"][0]

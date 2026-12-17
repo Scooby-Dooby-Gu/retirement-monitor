@@ -12,8 +12,10 @@ it. API keys are never written: headers aren't logged, and known key values and 
 scrubbed from everything that is. Inline images are replaced by their size.
 
 Cost: OpenRouter reports the charge per call (usage accounting), and that figure is used as is. Anthropic
-cost is computed from the token counts and `anthropic_pricing` (usage.py). Other models use `llm_pricing`
-in config.yaml (USD per million tokens) if set; otherwise the call is logged as "unpriced". Local models cost 0.
+cost is computed from the token counts and `anthropic_pricing` (defaults below). Other models use
+`llm_pricing` in config.yaml (USD per million tokens) if set; otherwise the call is logged as "unpriced".
+Local models cost 0. This log is the only cost record: usage.py reads its totals and the monthly budget
+from here.
 
 Logging never raises into the caller, and never hides the caller's own exception.
 
@@ -33,6 +35,7 @@ import sqlite3
 import sys
 import threading
 import time
+import types
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -43,6 +46,14 @@ log = logging.getLogger(__name__)
 
 LOG_DIR = DATA_DIR / "llm_log"
 PRICING: dict[str, dict] = {}   # non-Anthropic prices, USD per million tokens (config.yaml llm_pricing)
+
+# Anthropic list prices, USD per million tokens (pricing page, checked 2026-12-11). Override in config.yaml
+# `anthropic_pricing`. Cache writes: 1.25x input for the 5-minute cache, 2x for the 1-hour cache.
+DEFAULT_ANTHROPIC_PRICING = {
+    "claude-opus-5-5": {"input": 4.00, "output": 20.00, "cache_write_5m": 5.00, "cache_write_1h": 8.00,
+                        "cache_read": 0.20},
+}
+ANTHROPIC_PRICING: dict[str, dict] = dict(DEFAULT_ANTHROPIC_PRICING)
 
 _ctx: contextvars.ContextVar[dict] = contextvars.ContextVar("llmlog_ctx", default={})
 _lock = threading.Lock()
@@ -102,6 +113,50 @@ CREATE INDEX IF NOT EXISTS llm_calls_alert ON llm_calls(alert_id);
 def configure(raw_config: dict) -> None:
     PRICING.clear()
     PRICING.update((raw_config or {}).get("llm_pricing") or {})
+    ANTHROPIC_PRICING.clear()
+    ANTHROPIC_PRICING.update(DEFAULT_ANTHROPIC_PRICING)
+    ANTHROPIC_PRICING.update((raw_config or {}).get("anthropic_pricing") or {})
+
+
+# ------------------------------------------------------------------------------------------------ Anthropic cost
+
+def _anthropic_price(model_id: str) -> dict:
+    if model_id in ANTHROPIC_PRICING:
+        return ANTHROPIC_PRICING[model_id]
+    # Provider ids can carry a suffix; match on prefix, else fall back to Opus 5.5 rates (and say so).
+    for k, v in ANTHROPIC_PRICING.items():
+        if model_id and model_id.startswith(k):
+            return v
+    log.warning("no price for %s; using claude-opus-5-5 rates. Add it to anthropic_pricing in config.yaml", model_id)
+    return ANTHROPIC_PRICING.get("claude-opus-5-5") or DEFAULT_ANTHROPIC_PRICING["claude-opus-5-5"]
+
+
+def _get(u, key, default=0):
+    v = u.get(key) if isinstance(u, dict) else getattr(u, key, None)
+    return default if v is None else v
+
+
+def anthropic_tokens(u) -> dict:
+    """Normalise an Anthropic `usage` object (SDK model or dict) into our four billing buckets."""
+    if hasattr(u, "model_dump"):
+        u = u.model_dump()
+    cc = _get(u, "cache_creation", None) or {}
+    w1h = int(_get(cc, "ephemeral_1h_input_tokens", 0))
+    w5m = int(_get(cc, "ephemeral_5m_input_tokens", 0))
+    total_w = int(_get(u, "cache_creation_input_tokens", 0))
+    if w1h + w5m != total_w:  # older responses only give the total: treat it as 5-minute writes
+        w5m = max(total_w - w1h, 0)
+    return {"input_tokens": int(_get(u, "input_tokens", 0)), "output_tokens": int(_get(u, "output_tokens", 0)),
+            "cache_write_5m": w5m, "cache_write_1h": w1h, "cache_read_tokens": int(_get(u, "cache_read_input_tokens", 0))}
+
+
+def anthropic_cost(model_id: str, t: dict) -> float:
+    """USD for one call's tokens (from anthropic_tokens). Thinking is billed as output and is in output_tokens."""
+    p = _anthropic_price(model_id)
+    return (t["input_tokens"] * p["input"] + t["output_tokens"] * p["output"]
+            + t["cache_write_5m"] * p.get("cache_write_5m", p["input"] * 1.25)
+            + t["cache_write_1h"] * p.get("cache_write_1h", p["input"] * 2)
+            + t["cache_read_tokens"] * p.get("cache_read", p["input"] * 0.1)) / 1_000_000
 
 
 # ------------------------------------------------------------------------------------------------ context
@@ -154,6 +209,8 @@ def _plain(obj):
     """JSON-safe copy: SDK objects dumped, inline images replaced by their size."""
     if hasattr(obj, "model_dump"):
         obj = obj.model_dump(mode="json", exclude_none=True)
+    elif isinstance(obj, types.SimpleNamespace):   # test doubles shaped like SDK objects
+        obj = vars(obj)
     if isinstance(obj, dict):
         if obj.get("type") == "base64" and isinstance(obj.get("data"), str):
             return {k: (f"<{len(v)} base64 chars omitted>" if k == "data" else v) for k, v in obj.items()}
@@ -241,8 +298,6 @@ class Call:
             self.rec["response_json"] = _dumps(r.text)
 
     def anthropic(self, resp) -> None:
-        from . import usage
-
         d = _plain(resp)
         self.rec["response_json"] = _dumps(d)
         self.rec["model"] = d.get("model")
@@ -260,10 +315,10 @@ class Call:
                 texts.append(json.dumps({"tool_use": b.get("name"), "input": b.get("input")}, default=str))
         self.rec["response_text"] = scrub("\n".join(texts))
         self.rec["reasoning_text"] = scrub("\n".join(t for t in thinking if t)) or None
-        t = usage.tokens(d.get("usage") or {})
+        t = anthropic_tokens(d.get("usage") or {})
         self.rec |= {"input_tokens": t["input_tokens"], "output_tokens": t["output_tokens"],
                      "cached_tokens": t["cache_read_tokens"], "cache_write_tokens": t["cache_write_5m"] + t["cache_write_1h"],
-                     "cost_usd": usage.cost(self.rec["model"] or self.rec["model_requested"], t),
+                     "cost_usd": anthropic_cost(self.rec["model"] or self.rec["model_requested"], t),
                      "cost_source": "computed"}
 
     def openai_chat(self, data, *, local: bool = False) -> None:
@@ -471,5 +526,44 @@ def backfill_decisions(db_paths: list[Path], model_cfgs: dict[str, dict]) -> int
                 cols = ["uid"] + COLUMNS
                 conn.execute(f"INSERT OR IGNORE INTO llm_calls({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
                              [c.rec.get(k) for k in cols])
+                n += conn.total_changes - before
+    return n
+
+
+def backfill_api_usage(db_paths: list[Path]) -> int:
+    """Import Anthropic calls recorded only in the old `api_usage` table (before this log existed).
+
+    Rows from the day this log's first call was written onward are skipped (both trackers counted those), and so
+    are decision rows (backfill_decisions imports those with their prompts). Safe to run twice.
+    """
+    with contextlib.closing(connect()) as conn:
+        first = conn.execute("SELECT MIN(created_at) FROM llm_calls WHERE caller NOT IN ('backfill', 'api_usage')"
+                             ).fetchone()[0] or "9999"
+    n = 0
+    for path in db_paths:
+        try:
+            src = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            src.row_factory = sqlite3.Row
+            rows = src.execute("SELECT * FROM api_usage WHERE purpose != 'decision' AND created_at < ?",
+                               (first[:10],)).fetchall()
+            src.close()
+        except sqlite3.Error as exc:
+            log.info("no api_usage in %s: %s", path, exc)
+            continue
+        for r in rows:
+            rec = {"uid": "api_usage:" + hashlib.sha1(f"{r['created_at']}|{r['ref']}|{r['model_id']}".encode()).hexdigest(),
+                   "created_at": r["created_at"], "command": "backfill from api_usage", "db": path.name,
+                   "caller": "api_usage", "purpose": r["purpose"], "alert_id": r["alert_id"], "ref": r["ref"],
+                   "provider": "gemini" if (r["model_id"] or "").startswith("gemini") else
+                               "anthropic" if (r["model_id"] or "").startswith("claude") else "openrouter_chat",
+                   "model_requested": r["model_id"], "model": r["model_id"], "input_tokens": r["input_tokens"],
+                   "output_tokens": r["output_tokens"], "cached_tokens": r["cache_read_tokens"],
+                   "cache_write_tokens": r["cache_write_tokens"], "cost_usd": r["cost_usd"],
+                   "cost_source": "computed", "latency_s": r["seconds"], "ok": 1}
+            with contextlib.closing(connect()) as conn, conn:
+                before = conn.total_changes
+                cols = ["uid"] + COLUMNS
+                conn.execute(f"INSERT OR IGNORE INTO llm_calls({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                             [rec.get(k) for k in cols])
                 n += conn.total_changes - before
     return n

@@ -126,7 +126,7 @@ def test_alert_email_shows_model_calls(monkeypatch):
     from retire import notify
     from retire.detector import Move
 
-    for k in decide.KEY_FOR.values():
+    for k in __import__("retire.providers", fromlist=["x"]).KEYS.values():
         monkeypatch.setenv(k, "x")
 
     def fake(cfg, req, timeout):

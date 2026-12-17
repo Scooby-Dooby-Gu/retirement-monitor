@@ -340,34 +340,29 @@ def _print_backtest(backtest, rows, horizons, args, rel) -> None:
 
 
 def cmd_usage(settings, args) -> None:
-    """Opus API usage and cost: totals, by purpose, by month."""
-    from . import usage
+    """Paid model usage and cost (every provider): totals, by purpose, by month. From the model-call log."""
+    from . import escalate, usage
 
-    added = usage.sync_decisions()
-    if added:
-        print(f"(added {added} earlier Opus decision{'s' if added != 1 else ''} from their saved responses)\n")
     t = usage.totals(days=args.days, month=args.month)
     window = f"{args.month}" if args.month else (f"last {args.days} days" if args.days else "all time")
-    print(f"Opus API usage, {window}: {t['calls']} calls, ${t['cost_usd']:,.2f}")
+    print(f"Paid model usage, {window}: {t['calls']} calls, ${t['cost_usd']:,.2f}")
     print(f"  tokens: {t['input_tokens']:,} input, {t['cache_write_tokens']:,} cache write, "
           f"{t['cache_read_tokens']:,} cache read, {t['output_tokens']:,} output (incl. thinking)")
     if t["by_purpose"]:
-        print(f"\n  {'purpose':10} {'calls':>5} {'tokens in':>10} {'out':>8} {'cost':>9}")
+        print(f"\n  {'purpose':16} {'calls':>5} {'tokens in':>10} {'out':>8} {'cost':>9}")
         for k, v in sorted(t["by_purpose"].items()):
-            print(f"  {k:10} {v['calls']:5} {v['input_tokens']:10,} {v['output_tokens']:8,} {'$%.2f' % v['cost_usd']:>9}")
+            print(f"  {k:16} {v['calls']:5} {v['input_tokens']:10,} {v['output_tokens']:8,} {'$%.2f' % v['cost_usd']:>9}")
     if t["agent_runs"]:
-        print(f"\n  {t['agent_runs']} Opus investigation{'s' if t['agent_runs'] != 1 else ''}, "
+        print(f"\n  {t['agent_runs']} agent investigation{'s' if t['agent_runs'] != 1 else ''}, "
               f"${t['by_purpose']['agent']['cost_usd'] / t['agent_runs']:.2f} each on average")
     if not args.month and not args.days:
-        with db.connect() as conn:
-            months = conn.execute("SELECT substr(created_at, 1, 7) m, COUNT(*) n, SUM(cost_usd) c FROM api_usage"
-                                  " GROUP BY m ORDER BY m").fetchall()
+        months = usage.by_month()
         if months:
             print("\n  by month: " + ", ".join(f"{r['m']} ${r['c']:.2f} ({r['n']})" for r in months))
-    from . import escalate
     c = escalate.cfg(settings)
     print(f"\nMonth to date ${usage.month_to_date_usd():,.2f} of the ${c['monthly_budget_usd']:,.2f} monthly budget "
-          f"(config.yaml escalation.monthly_budget_usd). Prices: config.yaml anthropic_pricing.")
+          f"(config.yaml escalation.monthly_budget_usd). Details by model: retire llm-log. "
+          f"Calls from before the log existed: retire llm-log --backfill.")
 
 
 def cmd_plans(settings, args) -> None:
@@ -487,8 +482,6 @@ def cmd_trades(settings, args) -> None:
 
 def cmd_escalate(settings, args) -> None:
     """Run the Opus investigation on logged alerts by hand (it costs money: see `retire usage`)."""
-    from . import escalate
-
     closes = _closes_for(settings, args)
     if args.agent_model or args.agent_provider or args.effort:
         a_cfg = dict(settings.raw.get("agent") or {})
@@ -625,6 +618,7 @@ def cmd_llm_log(settings, args) -> None:
     if args.backfill:
         dbs = sorted(DATA_DIR.glob("*.db"))
         n = llmlog.backfill_decisions(dbs, decide.model_configs(settings))
+        n += llmlog.backfill_api_usage([p for p in dbs if p.name == "retire.db"])
         print(f"imported {n} past call{'s' if n != 1 else ''} from {', '.join(p.name for p in dbs)}\n")
     if args.show:
         r = llmlog.get(args.show)
@@ -717,7 +711,7 @@ def main(argv: list[str] | None = None) -> None:
     ev.add_argument("--out", default=str(DATA_DIR / "eval.db"))
     ev.add_argument("--start", default="2025-03-01")
     ev.add_argument("--limit", type=int, help="cap the number of cases (spread evenly over time)")
-    us = sub.add_parser("usage", help="Opus API usage and cost")
+    us = sub.add_parser("usage", help="paid model usage and cost against the monthly budget")
     us.add_argument("--days", type=int, help="only the last N days")
     us.add_argument("--month", help="YYYY-MM")
     lg = sub.add_parser("llm-log", help="every model call: spend by model and purpose, recent calls, one call in full")
@@ -729,7 +723,8 @@ def main(argv: list[str] | None = None) -> None:
     lg.add_argument("--recent", type=int, metavar="N", help="list the last N calls")
     lg.add_argument("--show", type=int, metavar="ID", help="print one call in full: prompt, reasoning, answer")
     lg.add_argument("--backfill", action="store_true",
-                    help="import past SELL/HOLD calls saved in data/*.db (prompts and responses) into the log")
+                    help="import past SELL/HOLD calls saved in data/*.db (prompts and responses), and older agent and "
+                         "lesson costs from retire.db, into the log")
     pl = sub.add_parser("plans", help="Opus's proposed plans; approve or reject them (nothing is traded)")
     pl.add_argument("words", nargs="*", metavar="[approve|reject] [N]",
                     help="nothing = pending plans; N = one plan in full; approve N / reject N = record your answer")
@@ -784,8 +779,7 @@ def main(argv: list[str] | None = None) -> None:
     args = p.parse_args(argv)
     _setup_logging(args.verbose)
     settings = load_settings()
-    from . import llmlog, usage
-    usage.configure(settings.raw)
+    from . import llmlog
     llmlog.configure(settings.raw)
     if args.db:
         db.DB_PATH = Path(args.db).resolve()

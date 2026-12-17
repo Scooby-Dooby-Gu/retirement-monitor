@@ -75,7 +75,7 @@ CREATE TABLE IF NOT EXISTS decisions (    -- SELL/HOLD calls from outside models
     created_at TEXT NOT NULL,
     UNIQUE (alert_id, model)
 );
-CREATE TABLE IF NOT EXISTS api_usage (    -- every paid model call (Anthropic): tokens and cost
+CREATE TABLE IF NOT EXISTS api_usage (    -- RETIRED 2026-12: costs live in data/llm_log (llmlog.py); kept for llmlog.backfill_api_usage
     id           INTEGER PRIMARY KEY,
     created_at   TEXT NOT NULL,
     model_id     TEXT NOT NULL,
@@ -306,21 +306,7 @@ def all_decisions(conn) -> list[sqlite3.Row]:
         " FROM decisions d JOIN alerts a ON a.id = d.alert_id ORDER BY a.date, a.id, d.model").fetchall()
 
 
-# ---- tiers 2 and 3: usage, escalations, plans, learning loop ----
-
-def save_usage(conn, row: dict) -> bool:
-    """Insert one usage row. Returns False if `ref` was already recorded."""
-    cols = ["created_at", "model_id", "purpose", "ref", "alert_id", "input_tokens", "output_tokens",
-            "cache_write_tokens", "cache_read_tokens", "cost_usd", "seconds"]
-    row = {"created_at": now_iso()} | row
-    cur = conn.execute(f"INSERT OR IGNORE INTO api_usage({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
-                       [row.get(c) for c in cols])
-    return cur.rowcount > 0
-
-
-def usage_since(conn, since_iso: str) -> list[sqlite3.Row]:
-    return conn.execute("SELECT * FROM api_usage WHERE created_at >= ? ORDER BY created_at", (since_iso,)).fetchall()
-
+# ---- tiers 2 and 3: escalations, plans, learning loop ----
 
 def save_escalation(conn, kind: str, alert_id, reasons: list[str], status: str, detail: str = "",
                     plan_id=None) -> int:

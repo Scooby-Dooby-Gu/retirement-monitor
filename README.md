@@ -172,7 +172,8 @@ monthly recap shows every acted-on plan with its effect so far.
   Google bills it at the cached rate from the second turn on (`agent.cache`). It can also run on Claude
   (`provider: anthropic`) or any tool-calling model on OpenRouter (`provider: openrouter_chat`, e.g.
   `openai/gpt-6.3-astra`), or try one with `retire escalate --alert N --dry-run --agent-model MODEL`.
-- Every paid model call is logged with its tokens and cost (prices in `config.yaml` `anthropic_pricing`). The
+- Every model call is logged with its tokens and cost in `data/llm_log` (prices in `config.yaml` `anthropic_pricing`
+  and `llm_pricing`); `retire usage` and the monthly budget read from that log. The
   weekly review and the monthly recap include a one-line usage summary.
 - Set `SEC_CONTACT` in `.env` (e.g. `Your Name you@example.com`) so triage and the agent can read SEC filings.
 - Details: DESIGN.md section 11.

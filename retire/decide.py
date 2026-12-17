@@ -27,8 +27,8 @@ import httpx
 import pandas as pd
 from pydantic import BaseModel, Field
 
-from . import analytics, db, llmlog, owners, playbook
-from .config import Settings, env
+from . import analytics, db, llmlog, owners, playbook, providers
+from .config import Settings
 from .momentum import momentum_call  # the free rule shown next to Opus (provider "rule")
 from .portfolio import combined_holdings
 
@@ -42,7 +42,6 @@ DEFAULT_MODELS = {
     "gemini_neon": {"provider": "gemini", "model": "gemini-4-neon"},
     "jev": {"provider": "openrouter_decisions", "model": "typesafe/jev-1.14"},
 }
-KEY_FOR = {"anthropic": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY", "openrouter_decisions": "OPENROUTER_API_KEY", "openrouter_chat": "OPENROUTER_API_KEY"}
 HORIZON_DAYS = 20
 
 
@@ -181,26 +180,13 @@ def _norm(d: Decision) -> dict:
 
 
 def _call_anthropic(cfg: dict, req: dict, timeout: float):
-    import anthropic  # imported here so the rest of the app runs without the package
-
-    client = anthropic.Anthropic(api_key=env("ANTHROPIC_API_KEY"), timeout=timeout)
-    body = dict(model=cfg["model"], max_tokens=16000, system=req["system"],
-                thinking={"type": "adaptive"},
-                output_config={"effort": cfg.get("effort", "high"), "format": {"type": "json_schema", "schema": req["schema"]}},
-                messages=[{"role": "user", "content": req["user"]}])
-    with llmlog.call("anthropic", cfg["model"], "decision", system=req["system"], prompt=req["user"], request=body,
-                     settings={"effort": cfg.get("effort", "high"), "max_tokens": 16000, "thinking": "adaptive",
-                               "prompt": req["version"]}) as lc:
-        resp = client.messages.create(**body)
-        lc.anthropic(resp)
-        if resp.stop_reason == "refusal":
-            raise RuntimeError(f"model declined: {getattr(resp, 'stop_details', None)}")
-        text = next((b.text for b in resp.content if b.type == "text"), "")
-        return _norm(req["parse"].model_validate_json(text)), resp.model, resp.model_dump_json()
+    r = providers.anthropic_message(model=cfg["model"], system=req["system"], content=req["user"], purpose="decision",
+                                    effort=cfg.get("effort", "high"), schema=req["schema"], timeout=timeout,
+                                    settings={"prompt": req["version"]})
+    return _norm(req["parse"].model_validate_json(r.text)), r.model, r.resp.model_dump_json()
 
 
 def _call_gemini(cfg: dict, req: dict, timeout: float):
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{cfg['model']}:generateContent"
     body = {
         "systemInstruction": {"parts": [{"text": req["system"]}]},
         "contents": [{"role": "user", "parts": [{"text": req["user"]}]}],
@@ -210,31 +196,18 @@ def _call_gemini(cfg: dict, req: dict, timeout: float):
         body["generationConfig"]["thinkingConfig"] = {"thinkingLevel": cfg["effort"]}
     if cfg.get("max_tokens"):    # thinking + answer
         body["generationConfig"]["maxOutputTokens"] = int(cfg["max_tokens"])
-    headers = {"x-goog-api-key": env("GEMINI_API_KEY")}
     logged = dict(system=req["system"], prompt=req["user"],
                   settings={"prompt": req["version"], "effort": cfg.get("effort"), "max_tokens": cfg.get("max_tokens")})
-
-    def attempt():
-        with llmlog.call("gemini", cfg["model"], "decision", request=body, **logged) as lc:
-            resp = httpx.post(url, json=body, headers=headers, timeout=timeout)
-            lc.http(resp)
-            if resp.status_code == 400 and "responseJsonSchema" in resp.text:
-                lc.fail("400: responseJsonSchema not supported; retrying with the schema in the prompt")
-                return None
-            resp.raise_for_status()
-            data = resp.json()
-            lc.gemini(data)
-            return _parse_gemini(cfg, req, data)
-
-    out = attempt()
-    if out is None:
+    try:
+        data, _ = providers.gemini_generate(cfg["model"], body, purpose="decision", timeout=timeout, **logged)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code != 400 or "responseJsonSchema" not in exc.response.text:
+            raise
         # Older API surface: put the schema in the prompt instead; validation below still enforces it.
         body["generationConfig"].pop("responseJsonSchema")
         body["contents"][0]["parts"][0]["text"] += "\n\nRespond with JSON matching: " + json.dumps(req["schema"])
-        out = attempt()
-        if out is None:
-            raise RuntimeError("Gemini rejected the JSON schema twice")
-    return out
+        data, _ = providers.gemini_generate(cfg["model"], body, purpose="decision", timeout=timeout, **logged)
+    return _parse_gemini(cfg, req, data)
 
 
 def _parse_gemini(cfg: dict, req: dict, data: dict):
@@ -251,16 +224,9 @@ def _parse_gemini(cfg: dict, req: dict, data: dict):
 def _call_openrouter_decisions(cfg: dict, req: dict, timeout: float):
     """Jev is a decision model on OpenRouter's Decisions API: typed choice + probabilities, no prose."""
     questions = {"action": {"type": "choice", "instructions": req["jev_instructions"], "criteria": req["jev_criteria"]}}
-    body = {"model": cfg["model"], "state": req["jev_state"], "questions": questions}
-    with llmlog.call("openrouter_decisions", cfg["model"], "decision", prompt=req["jev_state"], request=body,
-                     settings={"prompt": req["version"]}) as lc:
-        resp = httpx.post("https://openrouter.ai/api/alpha/decisions", json=body, timeout=timeout,
-                          headers={"Authorization": f"Bearer {env('OPENROUTER_API_KEY')}"})
-        lc.http(resp)
-        resp.raise_for_status()
-        data = resp.json()
-        lc.openrouter_decisions(data)
-        return _parse_jev(cfg, data)
+    data, _ = providers.openrouter_decision(cfg["model"], req["jev_state"], questions, purpose="decision",
+                                            timeout=timeout, settings={"prompt": req["version"]})
+    return _parse_jev(cfg, data)
 
 
 def _parse_jev(cfg: dict, data: dict):
@@ -272,7 +238,8 @@ def _parse_jev(cfg: dict, data: dict):
     p_sell = float(probs.get("SELL", 1.0 if a["choice"] == "SELL" else 0.0))
     reasoning = (f"Jev returns no written reasoning. Probabilities: SELL {p_sell:.2f}, "
                  f"HOLD {float(probs.get('HOLD', 1 - p_sell)):.2f}; confidence {a.get('confidence', 'n/a')}.")
-    return ({"decision": a["choice"], "p_sell": p_sell, "reasoning": reasoning}, data.get("model", cfg["model"]), json.dumps(data))
+    return ({"decision": a["choice"], "p_sell": p_sell, "reasoning": reasoning}, data.get("model", cfg["model"]),
+            json.dumps(data))
 
 
 def _call_openrouter_chat(cfg: dict, req: dict, timeout: float):
@@ -288,17 +255,11 @@ def _call_openrouter_chat(cfg: dict, req: dict, timeout: float):
                                 "json_schema": {"name": "decision", "strict": True, "schema": req["schema"]}},
             "messages": [{"role": "system", "content": req["system"]},
                          {"role": "user", "content": req["user"]}]}
-    with llmlog.call("openrouter_chat", cfg["model"], "decision", system=req["system"], prompt=req["user"],
-                     request=body, settings={**reasoning, "max_tokens": max_tokens,
-                                             "prompt": req["version"]}) as lc:
-        r = httpx.post("https://openrouter.ai/api/v1/chat/completions", timeout=timeout,
-                       headers={"Authorization": f"Bearer {env('OPENROUTER_API_KEY')}"}, json=body)
-        lc.http(r)
-        r.raise_for_status()
-        data = r.json()
-        lc.openai_chat(data)
-        text = data["choices"][0]["message"]["content"] or ""
-        return _norm(req["parse"].model_validate_json(text)), data.get("model", cfg["model"]), json.dumps(data)
+    data, _ = providers.openrouter_chat(body, purpose="decision", timeout=timeout, system=req["system"],
+                                        prompt=req["user"],
+                                        settings={**reasoning, "max_tokens": max_tokens, "prompt": req["version"]})
+    text = data["choices"][0]["message"]["content"] or ""
+    return _norm(req["parse"].model_validate_json(text)), data.get("model", cfg["model"]), json.dumps(data)
 
 
 PROVIDERS = {"anthropic": _call_anthropic, "gemini": _call_gemini, "openrouter_decisions": _call_openrouter_decisions,
@@ -322,9 +283,8 @@ def ask_one(label: str, cfg: dict, req: dict | str, timeout: float = 120) -> dic
                "jev_state": SYSTEM + "\n\n" + req, "jev_instructions": "", "jev_criteria": {"SELL": "", "HOLD": ""}}
     prompt = req["user"]
     row = {"model": label, "model_id": cfg["model"], "prompt": f"[{req['version']}]\n{prompt}"}
-    key = KEY_FOR[cfg["provider"]]
-    if not env(key):
-        return row | {"error": f"{key} is not set in .env"}
+    if not providers.has_key(cfg["provider"]):
+        return row | {"error": f"{providers.KEYS[cfg['provider']]} is not set in .env"}
     t0 = time.monotonic()
     try:
         with llmlog.context(ref=label):
@@ -385,11 +345,6 @@ def save_rows(alert_id: int, rows: list[dict], mode: str) -> None:
     with db.connect() as conn:
         for r in rows:
             db.save_decision(conn, r | {"alert_id": alert_id, "mode": mode})
-    from . import usage  # tokens and cost of the Opus calls, from their saved responses
-    try:
-        usage.sync_decisions()
-    except Exception:  # noqa: BLE001
-        log.exception("usage sync failed")
 
 
 DISPLAY = {"neon_or": "Gemini 4 Neon (via OpenRouter)", "astra": "GPT-6.3 Astra (via OpenRouter)", "momentum": "Momentum rule (drop + below 50-day average)", "opus": "Claude Opus 5.5", "gemini_neon": "Gemini 4 Neon", "jev": "Jev (via OpenRouter)"}

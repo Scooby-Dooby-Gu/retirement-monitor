@@ -753,7 +753,7 @@ the one-shot models. The one-shot prompt-v1 calls stay as they were (the 61-case
 small adapter per provider translates the same tools and messages (Anthropic `tool_use`/`tool_result` blocks vs
 OpenAI `tool_calls` and `role: "tool"` replies); the loop, the tools, the answer checks and the sizing are shared.
 On OpenRouter, `effort` becomes `reasoning.effort`, `max_tokens` is optional, and the cost OpenRouter reports goes
-into `api_usage`, so the monthly budget covers every provider. The decision is saved as `opus_agent` for Claude
+into the model-call log (`llmlog.py`), so the monthly budget covers every provider. The decision is saved as `opus_agent` for Claude
 and `agent_<model>` otherwise (or `agent.label`). Try one by hand without changing config:
 `retire escalate --alert 4 --dry-run --agent-model openai/gpt-6.3-astra --effort high`. First live run (Gemini 4
 Neon, effort low, TEAM -16.7% alert): 3 turns, 7 lookups called in parallel, $0.07, a TRIM by sector_cap.
@@ -772,14 +772,16 @@ week's risk (volatility, beta, VaR/ES, drawdown, weights, sector weights, share 
 note using only those numbers (checked), limits decide escalation, and the email includes the Opus usage line
 and the number of plans waiting.
 
-### 11.5 Opus usage and cost (`usage.py`)
+### 11.5 Paid model usage and cost (`usage.py`)
 
-Every Anthropic call is logged in `api_usage`: input, output (thinking included), cache-write and cache-read
-tokens, and cost from `anthropic_pricing` in `config.yaml` (Opus 5.5: $4 input, $20 output, $5 / $8 cache
-writes (5 min / 1 h), $0.20 cache reads, per million tokens). Purposes: `decision` (one-shot calls, taken from
-their saved responses, which also covers calls made before tracking), `agent` (one row per turn), `lesson`.
-`retire usage [--days N | --month YYYY-MM]` prints totals; the weekly review and monthly recap carry a
-one-line summary.
+There is one cost record: the model-call log (`llmlog.py`, section below), which every provider call goes through
+via `providers.py`. Anthropic cost is computed from the token counts and `anthropic_pricing` in `config.yaml`
+(Opus 5.5: $4 input, $20 output, $5 / $8 cache writes (5 min / 1 h), $0.20 cache reads, per million tokens);
+OpenRouter reports its own figure; Gemini uses `llm_pricing`. `usage.py` is a read-only view of that log: totals
+by purpose (`decision`, `agent` (one row per turn), `lesson`, `leadwatch`, ...), the month-to-date figure the
+escalation budget checks, and the one-line summary in the weekly review and monthly recap.
+`retire usage [--days N | --month YYYY-MM]` prints totals. The older `api_usage` table (Anthropic only, before
+2026-12-12) is no longer written; `retire llm-log --backfill` imports its rows into the log once.
 
 ### 11.6 How much to sell (`sizing.py`)
 
@@ -838,4 +840,4 @@ reasoning, full raw response, token counts (input, cached, output, reasoning), c
 (OpenRouter's own figure, computed from `anthropic_pricing` / `llm_pricing`, local, or unpriced), latency
 and error. The log ignores `--db`, so backtests against eval databases land in the same place and survive
 rebuilds. Headers are never logged; key values and key-shaped strings are scrubbed; inline images are
-replaced by their size. `api_usage` (usage.py) stays as the Opus budget ledger used by escalation.
+replaced by their size. It is also the budget ledger: `usage.py` and the escalation budget read from it.

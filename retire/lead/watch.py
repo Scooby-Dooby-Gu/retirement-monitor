@@ -24,13 +24,12 @@ import base64
 import json
 import logging
 import re
-import time
 from datetime import datetime, timezone
 from typing import Literal
 
 from pydantic import BaseModel
 
-from .. import db, llmlog, market, notify, usage
+from .. import db, market, notify, providers
 from ..config import Settings, env
 from . import LEAD_DIR, book, context, discord, watch_yaml
 
@@ -218,7 +217,7 @@ def extract(settings: Settings, msgs: list[dict], *, now: datetime | None = None
     configured, over budget, or failed."""
     from .. import escalate
 
-    if not cfg(settings)["extract_with_opus"] or not env("ANTHROPIC_API_KEY"):
+    if not cfg(settings)["extract_with_opus"] or not providers.has_key("anthropic"):
         return None
     block = escalate.budget_block(settings) if budget else None
     if block and "monthly" in block:
@@ -226,22 +225,11 @@ def extract(settings: Settings, msgs: list[dict], *, now: datetime | None = None
         return None
     content = build_content(settings, msgs, now=now, notes=notes)
     try:
-        import anthropic
-
-        model = "claude-opus-5-5"  # this call uses the Anthropic client; agent.model may be a Gemini/OpenRouter model
-        client = anthropic.Anthropic(api_key=env("ANTHROPIC_API_KEY"), timeout=180)
-        t0 = time.monotonic()
-        body = dict(model=model, max_tokens=16000, system=extract_system(settings), thinking={"type": "adaptive"},
-                    output_config={"effort": "medium", "format": {"type": "json_schema", "schema": EXTRACT_SCHEMA}},
-                    messages=[{"role": "user", "content": content}])
-        with llmlog.call("anthropic", model, purpose, system=body["system"], prompt=content, request=body,
-                         ref=",".join(m["id"] for m in msgs),
-                         settings={"effort": "medium", "max_tokens": 16000, "thinking": "adaptive"}) as lc:
-            resp = client.messages.create(**body)
-            lc.anthropic(resp)
-        usage.record(resp.model, resp.usage, purpose, ref=",".join(m["id"] for m in msgs),
-                     seconds=time.monotonic() - t0)
-        text = next((b.text for b in resp.content if b.type == "text"), "")
+        # This call is always Claude; agent.model may be a Gemini/OpenRouter model.
+        reply = providers.anthropic_message(model="claude-opus-5-5", system=extract_system(settings), content=content,
+                                            purpose=purpose, effort="medium", schema=EXTRACT_SCHEMA, timeout=180,
+                                            ref=",".join(m["id"] for m in msgs))
+        text = reply.text
         return json.loads(text)
     except Exception:  # noqa: BLE001
         log.exception("leadwatch: Opus read failed")
@@ -442,23 +430,14 @@ def jev_state(settings: Settings, msgs: list[dict], now: datetime | None = None,
 def classify_jev(settings: Settings, msgs: list[dict], *, now: datetime | None = None, notes: bool = True,
                  history_days: int | None = None, purpose: str = "leadwatch_jev") -> dict | None:
     """Jev's label for a batch: {category, probabilities, confidence}. None if no key or the call failed."""
-    if not env("OPENROUTER_API_KEY"):
+    if not providers.has_key("openrouter_decisions"):
         return None
-    import httpx
-
     c = cfg(settings)
     state = jev_state(settings, msgs, now=now, notes=notes, history_days=history_days)
-    body = {"model": c["jev_model"], "state": state,
-            "questions": {"category": {"type": "choice", "instructions": JEV_INSTRUCTIONS, "criteria": JEV_CRITERIA}}}
+    questions = {"category": {"type": "choice", "instructions": JEV_INSTRUCTIONS, "criteria": JEV_CRITERIA}}
     try:
-        with llmlog.call("openrouter_decisions", c["jev_model"], purpose, prompt=state, request=body,
-                         ref=",".join(m["id"] for m in msgs)) as lc:
-            resp = httpx.post("https://openrouter.ai/api/alpha/decisions", json=body, timeout=120,
-                              headers={"Authorization": f"Bearer {env('OPENROUTER_API_KEY')}"})
-            lc.http(resp)
-            resp.raise_for_status()
-            data = resp.json()
-            lc.openrouter_decisions(data)
+        data, _cost = providers.openrouter_decision(c["jev_model"], state, questions, purpose=purpose, timeout=120,
+                                                    ref=",".join(m["id"] for m in msgs))
         a = (data.get("answers", data) or {}).get("category") or {}
         if "choice" not in a:
             raise RuntimeError(f"no choice returned: {json.dumps(a)[:300]}")
