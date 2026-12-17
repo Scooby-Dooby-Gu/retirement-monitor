@@ -409,6 +409,82 @@ def cmd_plans(settings, args) -> None:
                   f"    Escalated because: {'; '.join(p['reasons'])}\n    Lookups: {', '.join(p['tools_used'])}")
 
 
+def cmd_trades(settings, args) -> None:
+    """Trades you made (usually on a plan), and what each did for you since: the opportunity cost."""
+    from . import trades
+
+    words = list(args.words)
+    action = words.pop(0) if words and words[0] in ("list", "add", "note") else "list"
+    today = datetime.now(settings.tz).date().isoformat()
+    with db.connect() as conn:
+        if action == "add":
+            prices = {}
+            for w in args.price or []:
+                tk, _, px = w.rpartition("=")
+                prices[tk.upper()] = float(px)
+            if args.plan and not args.ticker:
+                plan = db.get_plan(conn, args.plan)
+                if plan is None:
+                    sys.exit(f"no plan #{args.plan}")
+                if "" in prices:   # one bare price: fine when the plan trades one ticker
+                    tickers = {s["ticker"] for s in json.loads(plan["plan"])["plan"]["steps"]}
+                    if len(tickers) != 1:
+                        sys.exit("this plan trades several tickers; give --price TICKER=PRICE for each")
+                    prices = {tickers.pop(): prices[""]}
+                try:
+                    ids = trades.from_plan(conn, plan, prices, args.date or today, args.note or "")
+                except ValueError as e:
+                    sys.exit(str(e))
+                if plan["status"] == "pending":
+                    db.set_plan_status(conn, plan["id"], "approved", args.note or "acted on")
+            else:
+                if not (args.ticker and args.account and (args.sell or args.buy) and len(prices) == 1):
+                    sys.exit("give --plan N --price P, or --ticker --account --sell|--buy SHARES --price P")
+                ids = [trades.add(conn, date=args.date or today, account=args.account, ticker=args.ticker,
+                                  action="sell" if args.sell else "buy", shares=args.sell or args.buy,
+                                  price=next(iter(prices.values())), plan_id=args.plan, note=args.note or "")]
+            print(f"Recorded trade{'s' if len(ids) > 1 else ''} #{', #'.join(map(str, ids))}. Nothing was traded.")
+            return
+        if action == "note":
+            if len(words) < 2:
+                sys.exit('usage: retire trades note N "your note"')
+            try:
+                trades.set_note(conn, int(words[0]), " ".join(words[1:]))
+            except ValueError as e:
+                sys.exit(str(e))
+            print(f"Note saved on trade #{words[0]}.")
+            return
+    closes = _closes_for(settings, args)
+    trades.mark(closes)
+    rows = trades.report(settings, closes)
+    if not rows:
+        print("No trades recorded yet. After a trade: retire trades add --plan N --price P")
+        return
+    print("What each trade did for you: + means it helped, - means keeping still would have been better.")
+    for r in rows:
+        plan = (f" (plan #{r['plan_id']}" + (f" {r['plan_decision']}" if r["plan_decision"] else "") + ")"
+                if r["plan_id"] else "")
+        verb = "sold" if r["action"] == "sell" else "bought"
+        print(f"\n#{r['id']} {r['date']} {r['owner']} {verb} {r['shares']:g} {r['ticker']} @ ${r['price']:,.2f}"
+              f" = {fmt.money(r['amount'])}{plan}")
+        if r["note"]:
+            print(f"    Note: {r['note']}")
+        for h in trades.HORIZONS:
+            m = r["marks"].get(h)
+            if m:
+                print(f"    {h:>2} days ({m['date']}): ${m['close']:,.2f} ({fmt.pct(m['stock_pct'])}), "
+                      f"{'kept' if r['action'] == 'sell' else 'now'} worth {fmt.money(m['value'])}, "
+                      f"effect {fmt.signed_money(m['effect'])}")
+            else:
+                print(f"    {h:>2} days: not yet")
+        if r["latest"]:
+            m = r["latest"]
+            print(f"    latest ({m['date']}): ${m['close']:,.2f} ({fmt.pct(m['stock_pct'])}), "
+                  f"{'kept' if r['action'] == 'sell' else 'now'} worth {fmt.money(m['value'])}, "
+                  f"effect {fmt.signed_money(m['effect'])}")
+    print(f"\nAll trades together, at the latest close: {fmt.signed_money(trades.total_effect(rows))}")
+
+
 def cmd_escalate(settings, args) -> None:
     """Run the Opus investigation on logged alerts by hand (it costs money: see `retire usage`)."""
     from . import escalate
@@ -658,6 +734,18 @@ def main(argv: list[str] | None = None) -> None:
                     help="nothing = pending plans; N = one plan in full; approve N / reject N = record your answer")
     pl.add_argument("--all", action="store_true", help="include approved and rejected plans")
     pl.add_argument("--note", help="why (saved with your answer)")
+    td = sub.add_parser("trades", help="trades you made on a plan and their opportunity cost since (nothing is traded)")
+    td.add_argument("words", nargs="*", metavar="[add|note N TEXT]",
+                    help="nothing = every trade with what it did for you at 5, 20, 60 days and now; "
+                         "add = record one; note N TEXT = set a trade's note")
+    td.add_argument("--plan", type=int, help="add: the plan you acted on (alone: records all its steps)")
+    td.add_argument("--price", action="append", metavar="[TICKER=]PRICE", help="add: fill price per share")
+    td.add_argument("--date", help="add: trade date YYYY-MM-DD (default: today)")
+    td.add_argument("--ticker", help="add: one trade by hand")
+    td.add_argument("--account", help="add: account id from portfolio.yaml, e.g. owner_a")
+    td.add_argument("--sell", type=float, metavar="SHARES")
+    td.add_argument("--buy", type=float, metavar="SHARES")
+    td.add_argument("--note", help="add: why, or anything to remember")
     es = sub.add_parser("escalate", help="have Opus investigate logged alerts with its tools (costs money)")
     es.add_argument("--alert", type=int, nargs="+", required=True)
     es.add_argument("--dry-run", action="store_true", help="write the plan email to out/ instead of sending")
@@ -704,6 +792,6 @@ def main(argv: list[str] | None = None) -> None:
                    db_name=Path(db.DB_PATH).name)
     {"status": cmd_status, "check": cmd_check, "recap": cmd_recap, "tick": cmd_tick, "test-email": cmd_test_email,
      "bench": cmd_bench, "install-schedule": cmd_install_schedule, "prices": cmd_prices, "risk": cmd_risk,
-     "decide": cmd_decide, "backtest": cmd_backtest, "evalset": cmd_evalset, "usage": cmd_usage, "llm-log": cmd_llm_log, "plans": cmd_plans,
+     "decide": cmd_decide, "backtest": cmd_backtest, "evalset": cmd_evalset, "usage": cmd_usage, "llm-log": cmd_llm_log, "plans": cmd_plans, "trades": cmd_trades,
      "escalate": cmd_escalate, "weekly": cmd_weekly, "learn": cmd_learn, "regime": cmd_regime,
      "lead": cmd_lead, "leadwatch": cmd_lead, "papers": cmd_papers}[args.cmd](settings, args)

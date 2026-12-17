@@ -174,9 +174,16 @@ def run_recap(settings: Settings, year: int, month: int, *, dry_run: bool = Fals
                        "headline": t["headline"] if t else None})
 
     narrative, error = recap.write_narrative(stats, alerts, settings.llm)
-    from . import usage
+    from . import trades, usage
     usage_line = usage.summary_line(days=None, month=f"{year}-{month:02d}")
-    html = notify.render("recap.html", s=stats, n=narrative, alerts=alerts, usage_line=usage_line)
+    try:   # acted-on plans and what each did for you, as of month end (never blocks the recap)
+        trades.mark(closes)
+        acted = trades.by_plan(trades.report(settings, closes, as_of=stats["end_date"]))
+    except Exception:  # noqa: BLE001
+        log.exception("trades for the recap failed")
+        acted = []
+    html = notify.render("recap.html", s=stats, n=narrative, alerts=alerts, usage_line=usage_line,
+                         acted=acted, horizons=trades.HORIZONS)
     where = notify.deliver(recap.subject(stats), html, kind=f"recap-{year}-{month:02d}", dry_run=dry_run)
     return {"status": "ok", "month": f"{year}-{month:02d}", "narrative": narrative is not None,
             "llm_error": error, "result": where}
@@ -231,6 +238,12 @@ def run_learn(settings: Settings, closes=None) -> dict:
     # learn.run never raises; turn its "error" into the errors list the scheduler checks, so a failed
     # day is retried and reported instead of being recorded as done.
     errors = [f"learning loop: {out['error']}"] if out.get("error") else []
+    try:   # freeze each recorded trade's 5/20/60-day value (opportunity cost), see trades.py
+        from . import trades
+        out["trade_marks"] = trades.mark(closes)
+    except Exception as exc:  # noqa: BLE001
+        log.exception("trade marks failed")
+        errors.append(f"trade marks: {exc}")
     return {"status": "partial" if errors else "ok", "errors": errors} | out
 
 

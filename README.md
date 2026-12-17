@@ -142,10 +142,18 @@ Escalation is decided in code (`config.yaml` `escalation`): a move of 8% or more
 threshold), a serious news tag, Gemma unsure, or a limit crossed (1-day VaR 4%, one holding 35%, one sector
 45%). Budget guards: $25 a month and 3 agent reviews a day.
 
+When you act on a plan, record the fill with `retire trades add`. From then on code tracks the opportunity
+cost: for a sale, what the shares would be worth had you kept them against the cash the sale raised (for a
+buy, value against cost). It is frozen at 5, 20 and 60 trading days by the daily learning job, and the
+monthly recap shows every acted-on plan with its effect so far.
+
 ```bash
 .venv/bin/python -m retire plans                    # the agent's plans waiting for your answer
 .venv/bin/python -m retire plans 3                  # one plan in full
 .venv/bin/python -m retire plans approve 3          # or reject; records your answer, never trades
+.venv/bin/python -m retire trades add --plan 3 --price 100.00 --note "why"   # after you act on a plan at the broker
+.venv/bin/python -m retire trades                   # what each trade did for you at 5, 20, 60 days and now
+.venv/bin/python -m retire trades note 1 "text"     # change a trade's note
 .venv/bin/python -m retire escalate --alert 4 --dry-run   # have the agent investigate a logged alert now
 .venv/bin/python -m retire weekly --dry-run         # the weekly risk review (Fridays 17:00 ET automatically)
 .venv/bin/python -m retire learn --show             # how past calls did at 5 and 20 days, and Opus's lessons

@@ -123,6 +123,25 @@ CREATE TABLE IF NOT EXISTS call_scores (  -- learning loop: each call checked at
     correct     INTEGER NOT NULL,     -- SELL and stock lower, or HOLD and not lower
     PRIMARY KEY (decision_id, horizon)
 );
+CREATE TABLE IF NOT EXISTS trades (       -- trades you made at the broker (usually on a plan), recorded by hand
+    id         INTEGER PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    date       TEXT NOT NULL,         -- trade date, YYYY-MM-DD
+    account    TEXT NOT NULL,         -- account id from portfolio.yaml
+    ticker     TEXT NOT NULL,
+    action     TEXT NOT NULL,         -- sell | buy
+    shares     REAL NOT NULL,
+    price      REAL NOT NULL,         -- fill price per share
+    plan_id    INTEGER REFERENCES plans(id),
+    note       TEXT
+);
+CREATE TABLE IF NOT EXISTS trade_marks (  -- each trade's close 5, 20 and 60 trading days later, frozen once passed
+    trade_id INTEGER NOT NULL REFERENCES trades(id),
+    horizon  INTEGER NOT NULL,
+    date     TEXT NOT NULL,
+    close    REAL NOT NULL,
+    PRIMARY KEY (trade_id, horizon)
+);
 CREATE TABLE IF NOT EXISTS lessons (      -- short notes Opus writes about its own past calls, read next time
     id          INTEGER PRIMARY KEY,
     created_at  TEXT NOT NULL,
