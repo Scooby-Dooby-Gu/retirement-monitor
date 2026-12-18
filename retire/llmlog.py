@@ -195,6 +195,14 @@ def _secret_values() -> list[str]:
             if re.search(r"KEY|TOKEN|SECRET|PASSWORD", k, re.I) and v and len(v) >= 12]
 
 
+def _json_or_text(x):
+    """Tool-call arguments arrive as a JSON string from OpenAI-style APIs; keep them readable either way."""
+    try:
+        return json.loads(x) if isinstance(x, str) else x
+    except ValueError:
+        return x
+
+
 def scrub(text: str | None) -> str | None:
     if not text:
         return text
@@ -330,7 +338,10 @@ class Call:
         ch = (d.get("choices") or [{}])[0]
         m = ch.get("message") or {}
         self.rec["stop_reason"] = ch.get("finish_reason")
-        self.rec["response_text"] = scrub(m.get("content") or "")
+        calls = [json.dumps({"tool_use": (t.get("function") or {}).get("name"),
+                             "input": _json_or_text((t.get("function") or {}).get("arguments"))}, default=str)
+                 for t in m.get("tool_calls") or []]
+        self.rec["response_text"] = scrub("\n".join([m.get("content") or ""] + calls).strip())
         reasoning = m.get("reasoning") or m.get("reasoning_content")
         if not reasoning:  # readable parts of reasoning_details (encrypted parts are useless to read)
             reasoning = "\n".join(x.get("text") or x.get("summary") or "" for x in m.get("reasoning_details") or []
@@ -357,7 +368,10 @@ class Call:
         cand = (d.get("candidates") or [{}])[0]
         self.rec["stop_reason"] = cand.get("finishReason")
         parts = (cand.get("content") or {}).get("parts") or []
-        self.rec["response_text"] = scrub("".join(p.get("text", "") for p in parts if not p.get("thought")))
+        text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+        calls = [json.dumps({"tool_use": p["functionCall"].get("name"), "input": p["functionCall"].get("args")},
+                            default=str) for p in parts if p.get("functionCall")]
+        self.rec["response_text"] = scrub("\n".join([text] + calls).strip())
         self.rec["reasoning_text"] = scrub("".join(p.get("text", "") for p in parts if p.get("thought"))) or None
         u = d.get("usageMetadata") or {}
         cached = u.get("cachedContentTokenCount") or 0

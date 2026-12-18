@@ -181,6 +181,14 @@ monthly recap shows every acted-on plan with its effect so far.
 - Every model call is logged with its tokens and cost in `data/llm_log` (prices in `config.yaml` `anthropic_pricing`
   and `llm_pricing`); `retire usage` and the monthly budget read from that log. The
   weekly review and the monthly recap include a one-line usage summary.
+- Every agent run can be viewed as a trace in [Arize Phoenix](https://github.com/Arize-ai/phoenix), running
+  locally: the brief, each turn's thinking and tool calls, each tool's output, tokens and cost, and the final plan.
+  Install once in its own environment, then start it and open http://localhost:6006 (project `retire`):
+  `python3.13 -m venv ~/.phoenix/venv && ~/.phoenix/venv/bin/pip install arize-phoenix`, then
+  `PHOENIX_WORKING_DIR=~/.phoenix ~/.phoenix/venv/bin/phoenix serve`. Runs are sent as they finish while Phoenix is
+  up (`.venv/bin/pip install opentelemetry-sdk opentelemetry-exporter-otlp-proto-http openinference-semantic-conventions`);
+  `retire traces --plan N` sends one run again, `--backfill` sends every saved plan. The model-call log stays the record;
+  Phoenix being off never affects a run (`config.yaml` `tracing`).
 - Set `SEC_CONTACT` in `.env` (e.g. `Your Name you@example.com`) so triage and the agent can read SEC filings.
 - Details: DESIGN.md section 11.
 

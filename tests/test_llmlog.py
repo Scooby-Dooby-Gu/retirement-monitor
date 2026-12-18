@@ -177,3 +177,24 @@ def test_summary_groups_and_backfill(tmp_path):
     [s] = llmlog.summary("model")
     assert s["calls"] == 1 and s["cost_usd"] == pytest.approx(0.011504) and s["reasoning_tokens"] == 37
     assert llmlog.summary("purpose")[0]["k"] == "decision" and llmlog.recent(5)[0]["ticker"] == "META"
+
+
+def test_tool_calls_and_gemini_thoughts_are_readable_in_the_log():
+    from retire import llmlog
+    gemini = {"modelVersion": "gemini-4-neon", "candidates": [{"finishReason": "STOP", "content": {"parts": [
+        {"text": "Check the risk first.", "thought": True},
+        {"functionCall": {"name": "portfolio_risk", "args": {}}, "thoughtSignature": "SIG"},
+        {"functionCall": {"name": "sizing", "args": {"ticker": "ORCL"}}}]}}],
+        "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5, "thoughtsTokenCount": 7}}
+    with llmlog.call("gemini", "gemini-4-neon", "agent", ref="agent:9-1:turn1") as lc:
+        lc.gemini(gemini)
+    chat = {"model": "x", "choices": [{"finish_reason": "tool_calls", "message": {"content": None, "tool_calls": [
+        {"function": {"name": "news", "arguments": '{"ticker": "ORCL", "days": 7}'}}]}}], "usage": {}}
+    with llmlog.call("openrouter_chat", "x", "agent", ref="agent:9-1:turn2") as lc:
+        lc.openai_chat(chat)
+    rows = {r["ref"]: r for r in (llmlog.get(i["id"]) for i in llmlog.recent(2))}
+    g, o = rows["agent:9-1:turn1"], rows["agent:9-1:turn2"]
+    assert g["reasoning_text"] == "Check the risk first."
+    assert g["response_text"].splitlines() == ['{"tool_use": "portfolio_risk", "input": {}}',
+                                               '{"tool_use": "sizing", "input": {"ticker": "ORCL"}}']
+    assert o["response_text"] == '{"tool_use": "news", "input": {"ticker": "ORCL", "days": 7}}'

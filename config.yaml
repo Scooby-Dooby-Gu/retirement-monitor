@@ -133,6 +133,11 @@ agent:                            # tier 3: a model with tools (retire/agent.py)
   max_turns: 10                   # API round trips per investigation
   timeout_seconds: 300
 
+tracing:                          # agent runs as traces in Arize Phoenix (retire/tracing.py); skipped when it's not running
+  enabled: true
+  endpoint: http://localhost:6006
+  project: retire
+
 # How much Opus may propose to sell: it picks one of these methods and the share counts come from code
 # (retire/sizing.py). Remove a method from the list to take it off the menu.
 sizing:

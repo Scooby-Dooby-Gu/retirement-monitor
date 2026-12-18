@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from retire import agent, config, db, escalate, jobs, learn, llmlog, notify, review, usage
+from retire import agent, config, db, decide, escalate, jobs, learn, llmlog, notify, review, usage
 from retire.detector import Move
 
 
@@ -199,6 +199,8 @@ def test_agent_investigates_then_submits_plan(tmpdb):
         dec = db.decisions_for(conn, alert["id"])["opus_agent"]
     u = [r for r in llmlog.recent(20) if r["purpose"] == "agent"]
     assert plan["status"] == "pending" and plan["decision"] == "TRIM"
+    ref = json.loads(plan["plan"])["run_ref"]          # the plan points at its turns in the model-call log
+    assert ref.startswith(f"agent:{alert['id']}-") and f"{ref}:turn1" in {llmlog.get(r["id"])["ref"] for r in u}
     # The agent's own call is recorded (TRIM, not a SELL reconstructed from p_lower), with the share it sells.
     assert dec["decision"] == "TRIM" and dec["p_sell"] == 0.62
     sold = sum(st["shares"] for st in plan_steps(plan) if st["ticker"] == "AAA" and st["action"] in ("sell", "trim"))
@@ -534,7 +536,8 @@ def test_agent_runs_on_gemini_directly(tmpdb, monkeypatch):
     out = agent.review_alert(s, _alert(tmpdb), _closes(), ["big move"], mode="backfill", client=fake)
     url, first = fake.sent[0]
     assert url.endswith("/models/gemini-4-neon:generateContent")
-    assert first["generationConfig"] == {"maxOutputTokens": 4000, "thinkingConfig": {"thinkingLevel": "low"}}
+    assert first["generationConfig"] == {"maxOutputTokens": 4000,
+                                         "thinkingConfig": {"thinkingLevel": "low", "includeThoughts": True}}
     assert "risk reviewer" in first["systemInstruction"]["parts"][0]["text"]
     assert {d["name"] for d in first["tools"][0]["functionDeclarations"]} == {t["name"] for t in agent.TOOLS}
     bodies = [b for _, b in fake.sent]
@@ -607,3 +610,70 @@ def test_alert_email_shows_momentum_and_every_alert_goes_to_the_agent(tmpdb, mon
     with db.connect() as conn:
         models = {r["model"] for r in conn.execute("SELECT model FROM decisions").fetchall()}
     assert models == {"momentum", "news_prior"}       # no Opus one-shot asked
+
+
+def test_agent_run_becomes_a_phoenix_trace(tmpdb, monkeypatch):
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from retire import tracing
+    mem = InMemorySpanExporter()
+
+    def fake_tracer(c):
+        tp = TracerProvider()
+        tp.add_span_processor(SimpleSpanProcessor(mem))
+        return tp, tp.get_tracer("t")
+
+    monkeypatch.setattr(tracing, "_tracer", fake_tracer)
+    monkeypatch.setattr(tracing, "_up", lambda *a, **k: True)
+    s, closes = _settings(), _closes()
+    alert = _alert(tmpdb)
+    fake = FakeClient([
+        ([_block("tool_use", id="t1", name="price_history", input={"ticker": "AAA", "days": 10}),
+          _block("tool_use", id="t2", name="price_history", input={"ticker": "ZZZ", "days": 10})], "tool_use"),
+        ([_block("tool_use", id="t3", name="submit_answer", input=ANSWER)], "tool_use"),
+    ])
+    agent.review_alert(s, alert, closes, ["big move"], client=fake)     # exports at the end of the run
+    spans = {sp.name: sp for sp in mem.get_finished_spans()}
+    kinds = [sp.attributes["openinference.span.kind"] for sp in mem.get_finished_spans()]
+    assert sorted(kinds) == ["AGENT", "LLM", "LLM", "TOOL", "TOOL"]
+    root = next(sp for sp in mem.get_finished_spans() if sp.attributes["openinference.span.kind"] == "AGENT")
+    assert "TRIM" in root.name and '"decision": "TRIM"' in root.attributes["output.value"]
+    tools = [sp for sp in mem.get_finished_spans() if sp.attributes["openinference.span.kind"] == "TOOL"]
+    assert all(sp.parent.span_id == root.context.span_id for sp in tools)
+    assert '"rows"' in tools[0].attributes["output.value"] and "unknown symbol" in tools[1].attributes["output.value"]
+    assert json.loads(tools[0].attributes["input.value"]) == {"ticker": "AAA", "days": 10}
+    assert "turn 1" in spans and "price_history" in spans["turn 1"].attributes["output.value"]
+
+
+def test_tracing_is_skipped_quietly_when_phoenix_is_off(tmpdb):
+    from retire import tracing
+    assert tracing.export(None, 1) is False          # conftest: nothing listening
+
+
+def test_brief_context_lines(tmpdb, monkeypatch):
+    from retire import briefing
+    s, closes = _settings(), _closes()
+    alert = _alert(tmpdb)
+    d = alert["date"]
+    with db.connect() as conn:
+        db.save_alert(conn, d, "BBB", -6.0, -5.0, -3.1, True, None)                       # same day, another stock
+        old = db.save_alert(conn, "2026-01-01", "AAA", -5.0, -4.0, -2.8, True, None)
+        conn.execute("UPDATE alerts SET date = date(?, '-20 days') WHERE id = ?", (d, old))
+        db.save_decision(conn, {"alert_id": old, "model": "momentum", "decision": "SELL", "p_sell": 0.51,
+                                "reasoning": "r", "mode": "live"})
+        db.record_run(conn, "regime", "2026-05", "ok", json.dumps({"regime": {"month": "2026-05", "exposure": 0.75}}))
+    ctx = decide.build_context(s, alert, closes)
+    text = briefing.context_lines(s, ctx, closes, ["big move: -9.0%", briefing.EVERY_ALERT])
+    assert text.splitlines()[0] == "Risk flags: big move: -9.0%"
+    assert "mixed, 75%" in text and "Cash: $0 (0.0% of the portfolio)" in text
+    assert "Other alerts today: BBB -6.0% (z -3.1)." in text
+    assert "alert -5.0%" in text and "Open buy-back: the momentum rule said SELL" in text
+    assert briefing.risk_flags([briefing.EVERY_ALERT]) == "Risk flags: none (an ordinary move alert)"
+    # A failing piece is left out, never raised; past alerts skip the "now only" parts.
+    monkeypatch.setattr(briefing, "_regime", lambda *a: 1 / 0)
+    calls = []
+    monkeypatch.setattr(briefing, "_earnings", lambda *a: calls.append(a))
+    text = briefing.context_lines(s, ctx, closes, [], live=False)
+    assert "regime" not in text and calls == []

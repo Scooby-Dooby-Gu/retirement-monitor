@@ -241,6 +241,23 @@ def _print_backtest(backtest, rows, horizons, args, rel) -> None:
                   f"{fmt.signed_money(s['value_added_usd']):>12} {s['brier']:6.3f}")
 
 
+def cmd_traces(settings, args) -> None:
+    """Agent runs in Phoenix. New runs are sent automatically while Phoenix is running."""
+    from . import tracing
+
+    c = tracing.cfg(settings)
+    if not tracing._up(c["endpoint"]):
+        sys.exit(f"Phoenix is not running at {c['endpoint']}. Start it with: "
+                 "PHOENIX_WORKING_DIR=~/.phoenix ~/.phoenix/venv/bin/phoenix serve")
+    if args.plan:
+        ok = tracing.export(settings, args.plan, force=True)
+        print(f"plan {args.plan}: {'sent' if ok else 'not sent (no logged turns, see the log)'}")
+    elif args.backfill:
+        sent = tracing.backfill(settings)
+        print(f"sent {len(sent)} plan{'s' if len(sent) != 1 else ''}: {', '.join(map(str, sent)) or 'none'}")
+    print(f"open {c['endpoint']} (project {c['project']})")
+
+
 def cmd_usage(settings, args) -> None:
     """Paid model usage and cost (every provider): totals, by purpose, by month. From the model-call log."""
     from . import escalate, usage
@@ -676,6 +693,9 @@ def main(argv: list[str] | None = None) -> None:
     fw.add_argument("--dry-run", action="store_true", help="check: write the email to out/ instead of sending")
     fw.add_argument("--seed", action="store_true", help="check: record current messages without emailing")
     fw.add_argument("--basket", default="phase3", help="perf: which basket in data/lead/book.yaml")
+    tr = sub.add_parser("traces", help="send agent runs to Arize Phoenix (http://localhost:6006) to view as traces")
+    tr.add_argument("--plan", type=int, metavar="N", help="send one plan's run")
+    tr.add_argument("--backfill", action="store_true", help="send every saved plan (once: each send is a new trace)")
     i = sub.add_parser("install-schedule", help="write (and optionally load) the launchd job")
     i.add_argument("--load", action="store_true")
 
@@ -692,4 +712,4 @@ def main(argv: list[str] | None = None) -> None:
      "bench": cmd_bench, "install-schedule": cmd_install_schedule, "prices": cmd_prices, "risk": cmd_risk,
      "decide": cmd_decide, "backtest": cmd_backtest, "evalset": cmd_evalset, "usage": cmd_usage, "llm-log": cmd_llm_log, "plans": cmd_plans, "trades": cmd_trades,
      "escalate": cmd_escalate, "weekly": cmd_weekly, "learn": cmd_learn, "regime": cmd_regime,
-     "lead": cmd_lead, "papers": cmd_papers}[args.cmd](settings, args)
+     "lead": cmd_lead, "papers": cmd_papers, "traces": cmd_traces}[args.cmd](settings, args)

@@ -19,7 +19,7 @@ from typing import Literal
 import pandas as pd
 from pydantic import BaseModel, Field, ValidationError
 
-from . import analytics, db, decide, escalate, fmt, llmlog, news, news_prior, owners, papers, playbook, providers, signals, sizing
+from . import analytics, briefing, db, decide, escalate, fmt, llmlog, news, news_prior, owners, papers, playbook, providers, signals, sizing, tracing
 from .config import Settings, env
 from .momentum import momentum_call
 from .portfolio import combined_holdings
@@ -151,7 +151,7 @@ TOOLS = [
 def base_prompt(p: dict | None = None) -> str:
     """The agent's system prompt without the research brief."""
     return f"""You are the risk reviewer for {owners.portfolio(p, n_accounts="two")} (Account A and Account B). \
-{owners.facts(p)} A local model and fixed rules have escalated something to you because it may need a \
+{owners.facts(p)} A holding made an unusual move (or fixed rules flagged a risk) and it may need a \
 decision. You can look things up with tools before answering.
 
 How to work:
@@ -406,15 +406,19 @@ def momentum_line(c: dict) -> str:
             f"{fmt.signed((c['price'] / c['ma50'] - 1) * 100, suffix='%')} versus it.\n")
 
 
-def alert_brief(c: dict, reasons: list[str], prior_line: str | None = None) -> str:
-    """The escalated alert, built from decide.build_context (same facts the one-shot models see).
+def alert_brief(c: dict, reasons: list[str], prior_line: str | None = None, context: str | None = None) -> str:
+    """The alert, built from decide.build_context (same facts the one-shot models see), plus the momentum call.
 
     `prior_line` is the news vs no-news base rate from news_prior.brief_line (a weak prior computed in code).
+    `context` is briefing.context_lines: risk flags, regime, cash and sector, other alerts, this stock's recent
+    history with us, the lead trader, next earnings. Without it, only the risk flags are shown.
     """
-    return ("ESCALATED ALERT\nWhy it was escalated: " + "; ".join(reasons) + "\n\n" + decide.render_prompt(c)
+    head = context or briefing.risk_flags(reasons)
+    return ("MOVE ALERT\n" + decide.render_prompt(c)
             .replace("Decide: SELL the whole position now, or HOLD it.", "")
             + momentum_line(c)
             + (f"\n{prior_line}\n" if prior_line else "")
+            + f"\nContext (computed in code):\n{head}\n"
             + "\nLook into it, then call submit_answer: SELL, TRIM or HOLD, with a plan.")
 
 
@@ -613,7 +617,8 @@ class _GeminiChat:
     def turn(self, n: int, ref: str, alert_id, tool_calls) -> tuple[list, float]:
         c = self.c
         max_tokens = int(c.get("max_tokens", 16000))
-        gen = {"maxOutputTokens": max_tokens, "thinkingConfig": {"thinkingLevel": c["effort"]}}
+        # includeThoughts: Google returns a readable summary of the thinking (billed the same), saved to the log.
+        gen = {"maxOutputTokens": max_tokens, "thinkingConfig": {"thinkingLevel": c["effort"], "includeThoughts": True}}
         cache = self._cached_prefix()
         body = ({"cachedContent": cache} if cache else
                 {"systemInstruction": self.system, "tools": self.tools,
@@ -707,7 +712,7 @@ def investigate(settings: Settings, brief: str, toolbox: Toolbox, *, run_ref: st
                 text, err = toolbox.run(name, args)
                 results.append((call_id, text, err))
         if answer is not None:
-            return {"answer": answer, "tool_log": toolbox.log, "cost_usd": total, "turns": turn,
+            return {"answer": answer, "tool_log": toolbox.log, "cost_usd": total, "turns": turn, "run_ref": run_ref,
                     "seconds": round(time.monotonic() - t_start, 1)}
         if not results:  # ended with text and no answer: ask for it
             chat.nudge("Please call submit_answer now with your final answer.")
@@ -739,12 +744,14 @@ def review_alert(settings: Settings, alert, closes: pd.DataFrame, reasons: list[
                   prices={alert["ticker"]: ctx["price"]})
     run_ref = f"agent:{alert['id']}-{int(time.time())}"
     prior = news_prior.prior(alert["raw_pct"], news_prior._triage_llm(alert["triage"]))
-    brief = alert_brief(ctx, reasons, news_prior.brief_line(prior))
+    brief = alert_brief(ctx, reasons, news_prior.brief_line(prior),
+                        briefing.context_lines(settings, ctx, closes, reasons, live=mode == "live"))
     out = investigate(settings, brief, box, run_ref=run_ref, alert_id=alert["id"], client=client)
     a: Answer = out["answer"]
     plan = a.model_dump() | {"reasons": reasons, "accounts": {v: k for k, v in box.alias.items()},
                              "cost_usd": out["cost_usd"], "turns": out["turns"], "seconds": out["seconds"],
-                             "sizing": box.sized, "agent": names(settings)[0], "agent_model": cfg(settings)["model"]}
+                             "sizing": box.sized, "agent": names(settings)[0], "agent_model": cfg(settings)["model"],
+                             "run_ref": out["run_ref"]}   # its turns in the model-call log: ref = run_ref + ":turnN"
     with db.connect() as conn:
         plan_id = db.save_plan(conn, "alert", alert["id"], alert["ticker"], a.decision, a.p_lower, plan, out["tool_log"])
         if alert["id"] is not None:
@@ -755,6 +762,7 @@ def review_alert(settings: Settings, alert, closes: pd.DataFrame, reasons: list[
                                     "raw": json.dumps(plan), "seconds": out["seconds"]})
             if "news_prior" not in db.decisions_for(conn, alert["id"]):
                 news_prior.record(conn, alert["id"], alert["raw_pct"], alert["triage"], mode=mode)
+    tracing.export(settings, plan_id)   # to Phoenix if it's running; never raises
     return out | {"plan_id": plan_id, "plan": plan}
 
 
@@ -765,9 +773,11 @@ def review_portfolio(settings: Settings, review: dict, closes: pd.DataFrame, rea
     a: Answer = out["answer"]
     plan = a.model_dump() | {"reasons": reasons, "accounts": {v: k for k, v in box.alias.items()},
                              "cost_usd": out["cost_usd"], "turns": out["turns"], "seconds": out["seconds"],
-                             "sizing": box.sized, "agent": names(settings)[0], "agent_model": cfg(settings)["model"]}
+                             "sizing": box.sized, "agent": names(settings)[0], "agent_model": cfg(settings)["model"],
+                             "run_ref": out["run_ref"]}   # its turns in the model-call log: ref = run_ref + ":turnN"
     with db.connect() as conn:
         plan_id = db.save_plan(conn, "weekly", None, None, a.decision, a.p_lower, plan, out["tool_log"])
+    tracing.export(settings, plan_id)   # to Phoenix if it's running; never raises
     return out | {"plan_id": plan_id, "plan": plan}
 
 

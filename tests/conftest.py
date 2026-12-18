@@ -2,7 +2,7 @@
 can write to data/retire.db or data/llm_log, whatever it forgets to patch."""
 import pytest
 
-from retire import db, llmlog, notify
+from retire import briefing, db, llmlog, notify, tracing
 
 
 @pytest.fixture(autouse=True)
@@ -11,6 +11,9 @@ def _isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(db, "DB_PATH", tmp_path / "isolated.db")
     monkeypatch.setattr(notify, "OUT_DIR", tmp_path / "outbox")
     llmlog.configure({})
+    monkeypatch.setattr(tracing, "_up", lambda *a, **k: False)   # never send test runs to a local Phoenix
+    monkeypatch.setattr(briefing, "_earnings", lambda *a, **k: None)   # no network, no private data/lead in tests
+    monkeypatch.setattr(briefing, "_lead", lambda *a, **k: None)
 
 
 @pytest.fixture
