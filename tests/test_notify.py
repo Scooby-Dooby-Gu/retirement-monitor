@@ -107,3 +107,27 @@ def test_one_failing_ticker_does_not_stop_the_check(monkeypatch):
     summary = jobs.run_check(settings)
     assert seen == ["AAA", "BBB"]
     assert summary["status"] == "partial" and summary["errors"] == ["AAA: RuntimeError: boom"]
+
+
+def test_check_warns_once_when_a_symbol_has_only_old_saved_prices(monkeypatch):
+    import types
+    from zoneinfo import ZoneInfo
+
+    import pandas as pd
+
+    from retire import jobs, market, portfolio
+
+    today = pd.Timestamp.now(tz="America/New_York").normalize().tz_localize(None)
+    closes = pd.DataFrame({"X": [1.0]}, index=[today])
+    closes.attrs["from_cache"] = ["IGV"]
+    monkeypatch.setattr(market, "fetch_closes", lambda *a, **k: closes)
+    monkeypatch.setattr(portfolio, "snapshot", lambda *a: {"as_of": "today", "holdings": []})
+    sent = []
+    monkeypatch.setattr(jobs, "send_failure", lambda s, kind, msg: sent.append((kind, msg)))
+    settings = types.SimpleNamespace(all_symbols=[], tickers=[], tz=ZoneInfo("America/New_York"))
+    summary = jobs.run_check(settings)
+    assert summary["stale_prices"] == ["IGV"] and summary["status"] == "ok"
+    assert sent and sent[0][0] == "prices" and "IGV" in sent[0][1]
+    sent.clear()
+    jobs.run_check(settings, dry_run=True)       # a dry run sends nothing
+    assert sent == []

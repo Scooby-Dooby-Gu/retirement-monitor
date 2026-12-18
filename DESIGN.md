@@ -11,7 +11,7 @@ This breaks down into four requirements:
 | Requirement | How it's met |
 |---|---|
 | Track portfolio positions | `portfolio.yaml` holds both accounts. Values are computed from delayed prices. |
-| Free stock data (delay is fine) | Yahoo Finance via `yfinance`, with Stooq and a local SQLite cache as backups |
+| Free stock data (delay is fine) | Yahoo Finance via `yfinance`, with Massive (formerly Polygon, free plan) and a local SQLite cache as backups |
 | Alert on big one-day moves caused by **company news**, not the economy or markets | Detector adjusts for the sector, then the **News Triage Agent** (Gemma) explains the move |
 | Monthly recap by email to both | **Recap Agent** (Gemma) writes a narrative over numbers calculated in code |
 | Use Gemma locally whenever possible | Every LLM call goes to `gemma4:12b-mlx` on Ollama. No cloud LLM is used. |
@@ -266,7 +266,7 @@ Every price the app uses comes from `market.py`: daily closes (`fetch_closes`), 
 (`fetch_ohlc`), the latest price for share counts (`latest_prices`: Finnhub's real-time quote, else Yahoo) and
 adjusted closes from a date (`adjusted_closes`).
 
-- Prices come from `yfinance` with adjusted closes and roughly 15-minute delay. A missing symbol is retried alone, then fetched from Stooq, then read from the SQLite cache.
+- Prices come from `yfinance` with adjusted closes and roughly 15-minute delay. A missing symbol is retried alone, then its saved prices are topped up from Massive (one grouped call per missing day for all such symbols, or one history call per symbol without recent saved prices; 5 calls a minute). A symbol left on old saved prices gets one "needs attention" email a day.
 - Every fetched price is cached, which also gives the system its price history.
 
 ---
@@ -486,7 +486,7 @@ News alerts during the month: none
 | Model returns invalid JSON or breaks a rule | One corrective retry with the specific error, then the degraded email as above |
 | Backend lacks structured output | Detected once per call; switches to schema-in-prompt |
 | Model rambles or thinks forever | `max_tokens` cap plus a 180s timeout, with no silent SDK retries |
-| Yahoo drops a symbol | Retry alone → Stooq → SQLite cache. If all fail, the job errors and sends a failure email. |
+| Yahoo drops a symbol | Retry alone → SQLite cache topped up from Massive. Still stale: a "prices" failure email (once a day). Nothing at all: the job errors and sends a failure email. |
 | News source down | That source is skipped. Triage runs on whatever's left, or returns `no_clear_news`. |
 | Market holiday | The check is recorded as `market_closed`; no email |
 | Mac asleep | `tick` catches up: checks within 4 hours of their slot, recaps any time after the due date |
@@ -552,7 +552,7 @@ flowchart TB
         YAML --> PF
     end
 
-    YF["Yahoo Finance<br/>(Stooq backup)"] --> MKT
+    YF["Yahoo Finance<br/>(Massive backup)"] --> MKT
     SEC["SEC EDGAR"] --> NEWS
     FH["Finnhub"] --> NEWS
     GN["Google News RSS"] --> NEWS

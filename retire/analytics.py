@@ -1,6 +1,6 @@
 """Portfolio risk analytics and a daily open/close price history for backtesting.
 
-All math here is deterministic. Prices come from market.fetch_ohlc (Yahoo, Stooq as backup) and are stored in the
+All math here is deterministic. Prices come from market.fetch_ohlc (Yahoo, Massive as backup) and are stored in the
 `ohlc` table, so backtests run from the local database and give the same answer every time.
 """
 from __future__ import annotations

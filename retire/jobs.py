@@ -16,6 +16,13 @@ def run_check(settings: Settings, *, dry_run: bool = False, force: list[str] | N
     """Detect news-driven swings and email an alert for each. Returns a summary for logging."""
     force = [t.upper() for t in (force or [])]
     closes = market.fetch_closes(settings.all_symbols, period="2y")
+    stale = closes.attrs.get("from_cache") or []
+    if stale and not dry_run:
+        # Yahoo and Massive both failed for these: their prices stop at the last ones we saved, so they
+        # can't alert. At most one such email a day (send_failure).
+        send_failure(settings, "prices", "Yahoo and Massive had no recent prices for " + ", ".join(stale)
+                     + ". The monitor is using the last prices it saved for them, so moves in these can't "
+                       "trigger alerts until a source comes back. Everything else is checked as normal.")
     today = datetime.now(settings.tz).date()
     last_bar = closes.index[-1].date()
     if last_bar != today and not (ignore_closed or force):
@@ -31,6 +38,8 @@ def run_check(settings: Settings, *, dry_run: bool = False, force: list[str] | N
     snap = portfolio.snapshot(settings, closes)
     positions = {h["ticker"]: h for h in snap["holdings"]}
     summary = {"status": "ok", "as_of": snap["as_of"], "moves": [], "alerts": [], "errors": []}
+    if stale:
+        summary["stale_prices"] = stale
 
     for ticker in settings.tickers:
         try:

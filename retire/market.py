@@ -1,9 +1,13 @@
-"""Market data: daily closes from Yahoo Finance (yfinance), Stooq as backup. During market hours, today's
-price is replaced by Finnhub's real-time quote when FINNHUB_API_KEY is set (Yahoo's is ~15 minutes late)."""
+"""Market data: daily closes from Yahoo Finance (yfinance), Massive (formerly Polygon) as backup when
+MASSIVE_API_KEY is set. During market hours, today's price is replaced by Finnhub's real-time quote when
+FINNHUB_API_KEY is set (Yahoo's is ~15 minutes late)."""
 from __future__ import annotations
 
-import io
 import logging
+import re
+import threading
+import time
+from collections import deque
 from datetime import date, timedelta
 
 import httpx
@@ -81,20 +85,119 @@ def _from_yfinance(symbols: list[str], period: str | None = "2y", start: str | N
     return closes
 
 
-def _stooq(symbol: str, start: str | None = None) -> pd.DataFrame:
-    """Stooq's daily CSV for a US symbol (unadjusted), indexed by date."""
-    url = f"https://stooq.com/q/d/l/?s={symbol.lower()}.us&i=d" + (f"&d1={start.replace('-', '')}" if start else "")
-    resp = httpx.get(url, timeout=20)
-    resp.raise_for_status()
-    return pd.read_csv(io.StringIO(resp.text), parse_dates=["Date"]).set_index("Date")
+MASSIVE_API = "https://api.massive.com/v2/aggs"
+MASSIVE_CALLS_PER_MINUTE = 5        # the free plan's limit
+MASSIVE_FILL_DAYS = 14              # saved prices newer than this are topped up a day at a time
+_massive_calls: deque[float] = deque()
+_massive_lock = threading.Lock()
 
 
-def _from_stooq(symbol: str) -> pd.Series:
-    return _stooq(symbol)["Close"].rename(symbol)
+def _massive_wait() -> None:
+    """Block until another call fits in the free plan's 5 calls a minute."""
+    with _massive_lock:
+        while len(_massive_calls) >= MASSIVE_CALLS_PER_MINUTE:
+            wait = 60.5 - (time.monotonic() - _massive_calls[0])
+            if wait > 0:
+                log.info("Massive rate limit: waiting %.0fs", wait)
+                time.sleep(wait)
+            _massive_calls.popleft()
+        _massive_calls.append(time.monotonic())
+
+
+def _massive_get(path: str) -> list[dict]:
+    """One Massive call (rate-limited; a 429 waits a minute and tries once more). Returns its `results`."""
+    key = env("MASSIVE_API_KEY")
+    if not key:
+        raise RuntimeError("MASSIVE_API_KEY is not set")
+    for attempt in range(2):
+        _massive_wait()
+        resp = httpx.get(f"{MASSIVE_API}/{path}", params={"adjusted": "true", "sort": "asc", "limit": 50000,
+                                                           "apiKey": key}, timeout=30)
+        if resp.status_code == 429 and attempt == 0:     # over the limit anyway (another process): wait once
+            time.sleep(61)
+            continue
+        resp.raise_for_status()
+        return resp.json().get("results") or []
+    return []
+
+
+def _ny_date(ms: pd.Series) -> pd.DatetimeIndex:
+    """Massive's bar timestamps (ms, UTC) as New York calendar dates."""
+    return pd.DatetimeIndex(pd.to_datetime(ms, unit="ms", utc=True).dt.tz_convert("America/New_York")
+                            .dt.tz_localize(None).dt.normalize())
+
+
+def period_start(period: str, today: date | None = None) -> str:
+    """yfinance-style period ("2y", "6mo", "5d") as a start date, YYYY-MM-DD."""
+    m = re.fullmatch(r"(\d+)(d|wk|mo|y)", period)
+    if not m:
+        raise ValueError(f"unknown period {period!r}")
+    n, unit = int(m.group(1)), m.group(2)
+    step = pd.DateOffset(**{{"d": "days", "wk": "weeks", "mo": "months", "y": "years"}[unit]: n})
+    return (pd.Timestamp(today or date.today()) - step).strftime("%Y-%m-%d")
+
+
+def _massive(symbol: str, start: str) -> pd.DataFrame:
+    """Massive's daily bars for one US symbol from `start`, indexed by New York date. Split-adjusted only
+    (not for dividends, unlike Yahoo's closes). Free plan: 2 years of history, 5 calls a minute."""
+    rows = _massive_get(f"ticker/{symbol}/range/1/day/{start}/{date.today().isoformat()}")
+    if not rows:
+        raise RuntimeError(f"Massive returned no bars for {symbol}")
+    df = pd.DataFrame(rows)
+    df.index = _ny_date(df["t"])
+    return df.rename(columns={"o": "open", "h": "high", "l": "low", "c": "close", "v": "volume"})[
+        ["open", "high", "low", "close", "volume"]]
+
+
+def _massive_day(d: date) -> dict[str, float]:
+    """{symbol: close} for every US stock and ETF on one date, in one call (Massive's grouped daily bars)."""
+    return {r["T"]: float(r["c"]) for r in _massive_get(f"grouped/locale/us/market/stocks/{d.isoformat()}")
+            if r.get("T") and r.get("c")}
+
+
+def _backup(symbols: list[str], period: str, today: date | None = None) -> tuple[dict[str, pd.Series], list[str]]:
+    """Prices for symbols Yahoo couldn't give: our saved prices topped up from Massive.
+
+    Saved history that is recent gets the missing days from Massive's grouped call (one call per day for all
+    the symbols together); a symbol without it gets its whole history in one call per symbol. Returns
+    ({symbol: closes}, symbols whose latest closing price is still missing, i.e. only stale saved prices)."""
+    today = today or date.today()
+    out: dict[str, pd.Series] = {}
+    cached = {s: _from_cache(s) for s in symbols}
+    fill = [s for s, c in cached.items()
+            if len(c) >= 250 and c.index[-1] >= pd.Timestamp(today - timedelta(days=MASSIVE_FILL_DAYS))]
+    for s in [s for s in symbols if s not in fill]:
+        try:
+            out[s] = _massive(s, period_start(period, today))["close"].rename(s)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Massive history failed for %s: %s", s, exc)
+    if fill:
+        first = min(cached[s].index[-1] for s in fill).date() + timedelta(days=1)
+        days = [first + timedelta(days=i) for i in range((today - first).days)]   # up to yesterday
+        got: dict[date, dict[str, float]] = {}
+        for d in [d for d in days if nyse_open(d)]:
+            try:
+                got[d] = _massive_day(d)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Massive grouped bars failed for %s: %s", d, exc)
+        for s in fill:
+            new = {pd.Timestamp(d): px[s] for d, px in got.items() if s in px and pd.Timestamp(d) > cached[s].index[-1]}
+            out[s] = pd.concat([cached[s], pd.Series(new, dtype=float)]).rename(s) if new else cached[s].rename(s)
+    stale = []
+    last_day = max((d for d in (today - timedelta(days=i) for i in range(1, 8)) if nyse_open(d)), default=None)
+    for s in symbols:
+        if s not in out or out[s].dropna().empty:
+            if not cached[s].empty:
+                out[s] = cached[s].rename(s)
+            else:
+                out.pop(s, None)
+                continue
+        if last_day and out[s].dropna().index[-1] < pd.Timestamp(last_day):
+            stale.append(s)
+    return out, stale
 
 
 def _from_cache(symbol: str) -> pd.Series:
-    log.warning("using cached prices for %s (may be stale)", symbol)
     with db.connect() as conn:
         rows = conn.execute("SELECT date, close FROM prices WHERE symbol = ? ORDER BY date", (symbol,)).fetchall()
     return pd.Series({pd.Timestamp(r["date"]): r["close"] for r in rows}, dtype=float)
@@ -143,24 +246,36 @@ def overlay_live(closes: pd.DataFrame, quotes: dict[str, tuple[pd.Timestamp, flo
     return out
 
 
+def _put(closes: pd.DataFrame, series: pd.Series) -> pd.DataFrame:
+    if closes.empty:
+        return series.to_frame()
+    return closes.drop(columns=[series.name], errors="ignore").join(series, how="outer")
+
+
 def fetch_closes(symbols: list[str], period: str = "2y") -> pd.DataFrame:
-    """Daily closes (split/dividend adjusted). During market hours the last row is today's delayed price."""
+    """Daily closes (split/dividend adjusted). During market hours the last row is today's delayed price.
+
+    Symbols still missing their latest close after every source (only our own stale saved prices) are listed
+    in the result's attrs["from_cache"]."""
     closes = _from_yfinance(symbols, period)
     missing = [s for s in symbols if s not in closes.columns or closes[s].dropna().empty]
-    # Yahoo occasionally drops a symbol from a batch; retry it alone, then Stooq, then our own cache.
+    # Yahoo occasionally drops a symbol from a batch: retry it alone, then Massive on top of our saved prices.
+    still = []
     for sym in missing:
-        series = None
-        for source in (lambda: _from_yfinance([sym], period)[sym], lambda: _from_stooq(sym), lambda: _from_cache(sym)):
-            try:
-                s = source().dropna()
-                if not s.empty:
-                    series = s.rename(sym)
-                    break
-            except Exception as exc:  # noqa: BLE001
-                log.warning("price source failed for %s: %s", sym, exc)
-        if series is None:
+        try:
+            series = _from_yfinance([sym], period)[sym].dropna()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Yahoo retry failed for %s: %s", sym, exc)
+            series = pd.Series(dtype=float)
+        if series.empty:
+            still.append(sym)
+        else:
+            closes = _put(closes, series.rename(sym))
+    got, from_cache = _backup(still, period) if still else ({}, [])
+    for sym in still:
+        if sym not in got:
             raise RuntimeError(f"No price data for {sym} from any source")
-        closes = closes.drop(columns=[sym], errors="ignore").join(series, how="outer") if not closes.empty else series.to_frame()
+        closes = _put(closes, got[sym])
     closes = closes.sort_index()
     quotes = finnhub_quotes(list(closes.columns))
     if quotes:
@@ -173,6 +288,7 @@ def fetch_closes(symbols: list[str], period: str = "2y") -> pd.DataFrame:
             for d, v in closes[sym].dropna().items()
         ]
         db.save_prices(conn, rows)
+    closes.attrs["from_cache"] = from_cache
     return closes
 
 
@@ -229,19 +345,18 @@ def _ohlc_yfinance(symbols: list[str], start: str) -> dict[str, pd.DataFrame]:
     return out
 
 
-def _ohlc_stooq(symbol: str, start: str) -> pd.DataFrame:
-    df = _stooq(symbol, start)
-    return pd.DataFrame({"open": df["Open"], "high": df["High"], "low": df["Low"], "close": df["Close"],
-                         "adj_close": df["Close"], "volume": df.get("Volume", 0)})
+def _ohlc_massive(symbol: str, start: str) -> pd.DataFrame:
+    df = _massive(symbol, start)
+    return df.assign(adj_close=df["close"])[["open", "high", "low", "close", "adj_close", "volume"]]
 
 
 def fetch_ohlc(symbols: list[str], start: str) -> dict[str, pd.DataFrame]:
-    """Daily OHLC from `start`, per symbol: Yahoo first, Stooq for any symbol Yahoo didn't return."""
+    """Daily OHLC from `start`, per symbol: Yahoo first, Massive for any symbol Yahoo didn't return."""
     data = _ohlc_yfinance(symbols, start)
     for sym in [s for s in symbols if s not in data]:
         try:
-            log.warning("yfinance had no OHLC for %s; trying Stooq", sym)
-            data[sym] = _ohlc_stooq(sym, start)
+            log.warning("yfinance had no OHLC for %s; trying Massive", sym)
+            data[sym] = _ohlc_massive(sym, start)
         except Exception as exc:  # noqa: BLE001
             log.error("no OHLC for %s from any source: %s", sym, exc)
     return data
