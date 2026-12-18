@@ -2,11 +2,12 @@
 
 risk flags (which escalation rules fired), the market regime, cash and the sector's weight, other alerts the same
 day, this stock's last 60 days with us (alerts, plans, trades, an open buy-back), the lead trader's weight and
-recent moves (only where data/lead exists), and the next earnings date (Finnhub).
+recent moves (only where data/lead exists), the next earnings date (Finnhub), and the closest peers' moves, earnings
+and news (peers.py).
 
 Every part is optional: one that fails or has no data is left out, and none ever stops a run. On a past alert
 (`live=False`) only what was known before the alert date is used, and the parts that only exist as "now" (earnings
-calendar, the lead trader's current book) are left out.
+calendar, the lead trader's current book, peer news) are left out.
 """
 from __future__ import annotations
 
@@ -17,7 +18,7 @@ from datetime import date, datetime, timedelta, timezone
 import httpx
 import pandas as pd
 
-from . import db, escalate
+from . import db, escalate, peers
 from .config import Settings, env
 from .portfolio import combined_holdings
 
@@ -149,5 +150,6 @@ def context_lines(settings: Settings, c: dict, closes: pd.DataFrame, reasons: li
     if live:
         add("lead", lambda: _lead(settings, c["ticker"], datetime.now(timezone.utc)))
         add("earnings", lambda: _earnings(c["ticker"], c["date"]))
+        add("peers", lambda: peers.brief_lines(settings, c))
     return "\n".join(lines)
 

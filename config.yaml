@@ -67,6 +67,16 @@ triage:
   # Suppress the alert if the model is confident the move is sector/macro, not company news.
   suppress_macro_with_confidence: [high, medium]
 
+peers:                            # peer news in the agent's brief and its peer_news tool (retire/peers.py)
+  enabled: true
+  max_peers: 4                    # your list below first, then Finnhub's same-sub-industry peers (cached 7 days)
+  earnings_days: 2                # flag a peer's earnings report from this many days back
+  headlines_per_peer: 6           # news since the previous trading day, condensed by the local model (llm:)
+  summarize: true
+  summary_timeout_seconds: 60
+  lists:                          # optional: your own peers for a holding, closest first
+    SNDK: [MU, WDC, STX]
+
 schedule:
   timezone: America/New_York
   # Every 15 minutes while the market is open (launchd ticks every 15 min), plus one after the close.

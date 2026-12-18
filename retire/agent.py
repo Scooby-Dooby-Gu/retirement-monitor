@@ -19,7 +19,7 @@ from typing import Literal
 import pandas as pd
 from pydantic import BaseModel, Field, ValidationError
 
-from . import analytics, briefing, db, decide, escalate, fmt, llmlog, news, news_prior, owners, papers, playbook, providers, signals, sizing, tracing
+from . import analytics, briefing, db, decide, escalate, fmt, llmlog, news, news_prior, owners, papers, peers, playbook, providers, signals, sizing, tracing
 from .config import Settings, env
 from .momentum import momentum_call
 from .portfolio import combined_holdings
@@ -83,6 +83,17 @@ TOOLS = [
      "input_schema": {"type": "object", "properties": {
          "ticker": {"type": "string"}, "days": {"type": "integer", "description": "look-back, 1 to 30"}},
          "required": ["ticker", "days"], "additionalProperties": False}},
+    {"name": "peer_news",
+     "description": "News for the holding's closest peers (your list in config, then Finnhub's same-industry "
+                    "peers): each peer's move today, any earnings report in the last 2 days with EPS and revenue "
+                    "against estimates, and its headlines. Use it when a peer's results or news may explain the "
+                    "move. peer null gives the peer list; a symbol (any stock, e.g. MU) gives up to 20 headlines "
+                    "for that one.",
+     "input_schema": {"type": "object", "properties": {
+         "ticker": {"type": "string", "description": "the holding"},
+         "peer": {"type": ["string", "null"], "description": "one peer's symbol, or null for the holding's peers"},
+         "days": {"type": "integer", "description": "headline look-back, 1 to 14 (1 = since the previous trading day)"}},
+         "required": ["ticker", "peer", "days"], "additionalProperties": False}},
     {"name": "sec_filings",
      "description": "SEC 8-K/6-K filings for a holding in the last `days` days, with what each item means "
                     "(earnings, executive change, restatement, ...). Links to the filings.",
@@ -157,7 +168,8 @@ decision. You can look things up with tools before answering.
 How to work:
 - Start with past_calls to see how your earlier calls on similar moves turned out and what you learned.
 - Then check what you need: the price history against the sector and the market, the news and SEC filings, \
-and the portfolio's risk. Usually 3 to 6 lookups are enough. Don't repeat a lookup.
+peers' news when a peer's results or news may explain the move, and the portfolio's risk. Usually 3 to 6 \
+lookups are enough. Don't repeat a lookup.
 - Before proposing SELL or TRIM, call sizing for that holding.
 - Then call submit_answer once.
 
@@ -251,6 +263,10 @@ class Toolbox:
         items = news.gather(t, self.s.name(t), max(1, min(int(days), 30)), 20)
         return {"items": [{"kind": i.kind, "title": i.title, "source": i.source, "published": i.published[:16],
                            "summary": i.summary, "url": i.url} for i in items]}
+
+    def peer_news(self, ticker: str, peer: str | None, days: int) -> dict:
+        t = self._holding(ticker)
+        return peers.lookup(self.s, t, peer, days, cutoff=self.cutoff, closes=self.closes if self.cutoff else None)
 
     def sec_filings(self, ticker: str, days: int) -> dict:
         t = self._holding(ticker)
@@ -382,7 +398,8 @@ class Toolbox:
         """Returns (JSON text, is_error)."""
         t0 = time.monotonic()
         try:
-            fn = {"price_history": self.price_history, "news": self.news, "sec_filings": self.sec_filings,
+            fn = {"price_history": self.price_history, "news": self.news, "peer_news": self.peer_news,
+                  "sec_filings": self.sec_filings,
                   "portfolio_risk": self.portfolio_risk, "past_calls": self.past_calls,
                   "sizing": self.sizing, "trend_signals": self.trend_signals, "read_paper": papers.read_paper}[name]
             out, err = fn(**args), False
