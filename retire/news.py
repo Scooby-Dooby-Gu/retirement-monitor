@@ -44,11 +44,13 @@ def google_news(ticker: str, name: str, days: int) -> list[Item]:
     return items
 
 
-def finnhub(ticker: str, days: int) -> list[Item]:
+def finnhub(ticker: str, days: int, as_of: datetime | None = None) -> list[Item]:
+    """Company news over the last `days`. With `as_of` (a past moment), only what was published before it:
+    Finnhub's free plan keeps about a year of company news."""
     key = env("FINNHUB_API_KEY")
     if not key:
         return []
-    today = date.today()
+    today = as_of.date() if as_of else date.today()
     resp = httpx.get(
         "https://finnhub.io/api/v1/company-news",
         params={"symbol": ticker, "from": (today - timedelta(days=days)).isoformat(), "to": today.isoformat(), "token": key},
@@ -58,7 +60,7 @@ def finnhub(ticker: str, days: int) -> list[Item]:
     return [
         Item("headline", n["headline"], n.get("source", "Finnhub"),
              datetime.fromtimestamp(n["datetime"], timezone.utc).isoformat(), n["url"], (n.get("summary") or "")[:400])
-        for n in resp.json()
+        for n in resp.json() if not as_of or n["datetime"] < as_of.timestamp()
     ]
 
 
@@ -69,8 +71,9 @@ def _sec_cik_map(contact: str) -> dict[str, int]:
     return {v["ticker"].upper(): int(v["cik_str"]) for v in resp.json().values()}
 
 
-def sec_filings(ticker: str, days: int) -> list[Item]:
-    """Recent 8-K (US) / 6-K (foreign) filings: the most reliable 'something happened' signal."""
+def sec_filings(ticker: str, days: int, as_of: datetime | None = None) -> list[Item]:
+    """Recent 8-K (US) / 6-K (foreign) filings: the most reliable 'something happened' signal.
+    With `as_of`, only filings accepted by EDGAR before that moment, from the `days` before it."""
     contact = env("SEC_CONTACT")
     if not contact:
         return []
@@ -80,14 +83,16 @@ def sec_filings(ticker: str, days: int) -> list[Item]:
     resp = httpx.get(f"https://data.sec.gov/submissions/CIK{cik:010d}.json", headers={"User-Agent": contact}, timeout=20)
     resp.raise_for_status()
     recent = resp.json()["filings"]["recent"]
-    cutoff = (date.today() - timedelta(days=days)).isoformat()
+    cutoff = ((as_of.date() if as_of else date.today()) - timedelta(days=days)).isoformat()
     items = []
-    for form, fdate, acc, doc, items_desc in zip(
+    for form, fdate, acc, doc, items_desc, accepted in zip(
         recent["form"], recent["filingDate"], recent["accessionNumber"], recent["primaryDocument"],
-        recent.get("items", [""] * len(recent["form"])),
+        recent.get("items", [""] * len(recent["form"])), recent.get("acceptanceDateTime", [""] * len(recent["form"])),
     ):
         if fdate < cutoff:
             break
+        if as_of and (not accepted or datetime.fromisoformat(accepted.replace("Z", "+00:00")) >= as_of):
+            continue
         if form in ("8-K", "6-K", "8-K/A"):
             url = f"https://www.sec.gov/Archives/edgar/data/{cik}/{acc.replace('-', '')}/{doc}"
             title = f"{form} filed {fdate}" + (f" (items {items_desc})" if items_desc else "")
@@ -107,9 +112,14 @@ def _explain_8k_items(items_desc: str) -> str:
     return ", ".join(parts)
 
 
-def gather(ticker: str, name: str, days: int, limit: int) -> list[Item]:
+def gather(ticker: str, name: str, days: int, limit: int, as_of: datetime | None = None) -> list[Item]:
+    """Filings first, then the newest headlines. With `as_of`, a past moment: only what was out by then
+    (Google News has no history, so it is left out)."""
     items: list[Item] = []
-    for fetch in (lambda: sec_filings(ticker, days), lambda: finnhub(ticker, days), lambda: google_news(ticker, name, days)):
+    fetches = [lambda: sec_filings(ticker, days, as_of), lambda: finnhub(ticker, days, as_of)]
+    if as_of is None:
+        fetches.append(lambda: google_news(ticker, name, days))
+    for fetch in fetches:
         try:
             items.extend(fetch())
         except Exception as exc:  # noqa: BLE001

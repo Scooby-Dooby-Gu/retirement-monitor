@@ -464,7 +464,7 @@ def test_agent_runs_on_an_openrouter_model(tmpdb):
     out = agent.review_alert(s, _alert(tmpdb), _closes(), ["big move"], mode="backfill", client=fake)
     first = fake.sent[0]
     assert first["model"] == "openai/gpt-6.3-astra" and first["reasoning"] == {"effort": "high"}
-    assert first["messages"][0]["role"] == "system" and "risk reviewer" in first["messages"][0]["content"]
+    assert first["messages"][0]["role"] == "system" and "active portfolio manager" in first["messages"][0]["content"]
     assert {t["function"]["name"] for t in first["tools"]} == {t["name"] for t in agent.TOOLS}
     assert first["session_id"].startswith("agent:") and ":turn" not in first["session_id"]
     assert {b["session_id"] for b in fake.sent} == {first["session_id"]}   # same session every turn, for caching
@@ -538,7 +538,7 @@ def test_agent_runs_on_gemini_directly(tmpdb, monkeypatch):
     assert url.endswith("/models/gemini-4-neon:generateContent")
     assert first["generationConfig"] == {"maxOutputTokens": 4000,
                                          "thinkingConfig": {"thinkingLevel": "low", "includeThoughts": True}}
-    assert "risk reviewer" in first["systemInstruction"]["parts"][0]["text"]
+    assert "active portfolio manager" in first["systemInstruction"]["parts"][0]["text"]
     assert {d["name"] for d in first["tools"][0]["functionDeclarations"]} == {t["name"] for t in agent.TOOLS}
     bodies = [b for _, b in fake.sent]
     assert all(b["systemInstruction"] == first["systemInstruction"] and b["tools"] == first["tools"] for b in bodies)

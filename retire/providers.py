@@ -122,6 +122,9 @@ def gemini_generate(model: str, body: dict, *, purpose: str, timeout: float, htt
                 r.raise_for_status()
                 data = r.json()
                 lc.gemini(data)
+                factor = getattr(http, "price_factor", None)   # batch.BatchClient: Batch API price
+                if factor and lc.rec.get("cost_usd") is not None:
+                    lc.rec |= {"cost_usd": lc.rec["cost_usd"] * factor, "cost_source": "computed_batch"}
                 return data, _cost(lc)
         time.sleep(2 ** attempt)
     raise AssertionError("unreachable")

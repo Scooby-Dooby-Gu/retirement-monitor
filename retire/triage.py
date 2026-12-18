@@ -98,9 +98,10 @@ def _check(items: list[news.Item]):
     return check
 
 
-def triage(move: Move, name: str, llm_cfg: dict, triage_cfg: dict) -> dict:
-    """Returns a dict ready for the email template and the alert log. Never raises."""
-    items = news.gather(move.ticker, name, triage_cfg["news_lookback_days"], triage_cfg["max_headlines"])
+def triage(move: Move, name: str, llm_cfg: dict, triage_cfg: dict, as_of=None) -> dict:
+    """Returns a dict ready for the email template and the alert log. Never raises.
+    `as_of` (a past datetime) triages with only the news that was out by then (evalset.add_news)."""
+    items = news.gather(move.ticker, name, triage_cfg["news_lookback_days"], triage_cfg["max_headlines"], as_of=as_of)
     result: dict = {"items": [it.to_dict() for it in items], "llm": None, "error": None}
     try:
         t, meta = llm.structured(llm_cfg, system_prompt(), _prompt(move, name, items), Triage, check=_check(items),

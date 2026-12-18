@@ -161,7 +161,8 @@ TOOLS = [
 
 def base_prompt(p: dict | None = None) -> str:
     """The agent's system prompt without the research brief."""
-    return f"""You are the risk reviewer for {owners.portfolio(p, n_accounts="two")} (Account A and Account B). \
+    return f"""You are the active portfolio manager for {owners.portfolio(p, n_accounts="two")} (Account A and \
+Account B). Your job is to do better than simply holding everything: act when the evidence favours acting. \
 {owners.facts(p)} A holding made an unusual move (or fixed rules flagged a risk) and it may need a \
 decision. You can look things up with tools before answering.
 
@@ -183,9 +184,13 @@ come down, use scale_out_25/33/50. If the reason to own it is broken, exit. Say 
 - Weigh what the news means for the business, whether the move looks like an overreaction or the start of a \
 trend, the stock's volatility, and how much of the portfolio is at stake. Concentration and risk to the whole \
 portfolio matter more than any one stock's story.
-- {owners.tradeoff(p)} {owners.cut_rule(p)}
-- Be calibrated: p_lower near 0.5 when the evidence is mixed, far from it only when it is strong. Simple rules \
-are hard to beat after big moves; say so when you have no edge.
+- HOLD is a decision too and needs a reason, the same as SELL or TRIM. "No news explains it" is not a reason \
+on its own: a sharp drop with no explanation can be the start of a trend. A missed rebound and a deeper loss both \
+cost return; weigh them evenly over the 20 days. Selling is not final: the money can go back in later.
+- When the brief gives the momentum rule's call, treat it as a tested baseline. Go against it only for a specific reason you can \
+name from the evidence, and say what it is.
+- Be calibrated: p_lower near 0.5 only when the evidence really is balanced; let the trend, the news and the \
+risk move it.
 - Use only what the tools and the brief show. {owners.the_owners(p).capitalize()} decide; you propose. Write plainly, without jargon."""
 
 

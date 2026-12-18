@@ -204,6 +204,23 @@ def cmd_evalset(settings, args) -> None:
           f"      python -m retire --db {out} backtest --no-update")
 
 
+def _test_db_only(args, what: str) -> None:
+    from .config import DB_PATH as LIVE_DB
+    if not args.db or Path(args.db).resolve() == Path(LIVE_DB).resolve():
+        raise SystemExit(f"{what} writes to the database: run it on a test database, e.g. retire --db data/evalset.db ...")
+
+
+def cmd_evalset_news(settings, args) -> None:
+    from . import evalset
+    _test_db_only(args, "evalset-news")
+    print(json.dumps(evalset.add_news(settings, redo=args.redo, limit=args.limit), indent=2))
+
+
+def cmd_evalset_key(settings, args) -> None:
+    from . import evalset
+    print(json.dumps(evalset.answer_key(settings, Path(args.out)), indent=2))
+
+
 def cmd_backtest(settings, args) -> None:
     from . import analytics, backtest
 
@@ -239,6 +256,24 @@ def _print_backtest(backtest, rows, horizons, args, rel) -> None:
             rank += 0 if base else 1
             print(f"  {'' if base else rank:<4} {s['model']:12} {s['sells']:5} {s['hit_rate_pct']:7.0f}% "
                   f"{fmt.signed_money(s['value_added_usd']):>12} {s['brier']:6.3f}")
+
+
+def cmd_agent_backtest(settings, args) -> None:
+    """The Gemini agent on past alerts in a test database, through the Batch API (half price), under a budget."""
+    from . import batch
+    from .config import DB_PATH as LIVE_DB
+    if not args.db or Path(args.db).resolve() == Path(LIVE_DB).resolve():
+        raise SystemExit("agent-backtest writes plans and decisions: run it on a test database, "
+                         "e.g. retire --db data/eval_neon.db agent-backtest ...")
+    closes = _closes_for(settings, args)
+    if args.seed_regime:
+        print(f"regime months written: {batch.seed_regime(settings, closes)}")
+    spent = 0.0
+    for arm in args.arms:
+        res = batch.agent_backtest(settings, args.alert, closes, arm=arm, budget_usd=args.budget - spent)
+        spent += res["spent_usd"]
+        print(json.dumps(res, indent=1, default=str))
+    print(f"batch spend: ${spent:.2f} of ${args.budget:.2f}. Score: retire --db {args.db} backtest --no-update")
 
 
 def cmd_traces(settings, args) -> None:
@@ -631,6 +666,11 @@ def main(argv: list[str] | None = None) -> None:
     ev.add_argument("--out", default=str(DATA_DIR / "eval.db"))
     ev.add_argument("--start", default="2025-03-01")
     ev.add_argument("--limit", type=int, help="cap the number of cases (spread evenly over time)")
+    en = sub.add_parser("evalset-news", help="add the news known at each case's time to a test db (--db), triaged locally")
+    en.add_argument("--redo", action="store_true")
+    en.add_argument("--limit", type=int, help="only this many cases (to try it)")
+    ek = sub.add_parser("evalset-key", help="the answer key of a test db (--db): later returns, dev/test split")
+    ek.add_argument("--out", default=str(DATA_DIR / "evalset" / "cases.csv"))
     us = sub.add_parser("usage", help="paid model usage and cost against the monthly budget")
     us.add_argument("--days", type=int, help="only the last N days")
     us.add_argument("--month", help="YYYY-MM")
@@ -693,6 +733,12 @@ def main(argv: list[str] | None = None) -> None:
     fw.add_argument("--dry-run", action="store_true", help="check: write the email to out/ instead of sending")
     fw.add_argument("--seed", action="store_true", help="check: record current messages without emailing")
     fw.add_argument("--basket", default="phase3", help="perf: which basket in data/lead/book.yaml")
+    ab = sub.add_parser("agent-backtest", help="the Gemini agent on past alerts via the Batch API (test --db only)")
+    ab.add_argument("--alert", type=int, nargs="+", required=True)
+    ab.add_argument("--arms", nargs="+", default=["new", "old"],
+                    help="labels: old = the prompt and brief before 2026-12-18; any other = as they are now")
+    ab.add_argument("--budget", type=float, default=2.0, help="stop sending batches past this many dollars")
+    ab.add_argument("--seed-regime", action="store_true", help="first write past monthly regime calls into the test db")
     tr = sub.add_parser("traces", help="send agent runs to Arize Phoenix (http://localhost:6006) to view as traces")
     tr.add_argument("--plan", type=int, metavar="N", help="send one plan's run")
     tr.add_argument("--backfill", action="store_true", help="send every saved plan (once: each send is a new trace)")
@@ -712,4 +758,6 @@ def main(argv: list[str] | None = None) -> None:
      "bench": cmd_bench, "install-schedule": cmd_install_schedule, "prices": cmd_prices, "risk": cmd_risk,
      "decide": cmd_decide, "backtest": cmd_backtest, "evalset": cmd_evalset, "usage": cmd_usage, "llm-log": cmd_llm_log, "plans": cmd_plans, "trades": cmd_trades,
      "escalate": cmd_escalate, "weekly": cmd_weekly, "learn": cmd_learn, "regime": cmd_regime,
-     "lead": cmd_lead, "papers": cmd_papers, "traces": cmd_traces}[args.cmd](settings, args)
+     "lead": cmd_lead, "papers": cmd_papers, "traces": cmd_traces,
+     "agent-backtest": cmd_agent_backtest,
+     "evalset-news": cmd_evalset_news, "evalset-key": cmd_evalset_key}[args.cmd](settings, args)
