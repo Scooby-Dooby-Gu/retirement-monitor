@@ -6,7 +6,7 @@ turn, their requests go to Google as one batch job (models/{model}:batchGenerate
 job is polled until it ends (usually a minute or two) and each thread gets its own answer back, so the loop, the
 tools and the logging are the same as a live run. Turn N of every investigation shares one batch.
 
-Spend is capped: before a batch is sent, its cost is estimated as 1.5x the dearest request of the previous batch
+Spend is capped: before a batch is sent, its cost is estimated as 1.4x the average request of the previous batch
 (later turns carry more context, so they cost more); if the total
 would pass the budget, those requests are refused and their investigations stop with an error.
 
@@ -32,7 +32,8 @@ log = logging.getLogger(__name__)
 PRICE_FACTOR = 0.5            # Google: batch requests cost half the interactive price
 FIRST_GUESS_USD = 0.015       # cost of one request before any has come back (a Neon first turn at batch price is ~$0.008)
 UNPRICED_USD = 0.04           # a request whose model has no price in config llm_pricing
-GROWTH = 1.5                  # next turn's request vs the dearest of the last batch
+GROWTH = 1.4                  # next turn's request vs the average of the last batch (the dearest overstated it
+                              # 2x on 2026-12-18 and stopped 39 runs that would have fit)
 
 
 class _Response:
@@ -171,19 +172,19 @@ class BatchClient:
             for _, _, slot in batch:
                 self._resolve(slot, _Response(503, text=str(exc)))
             return
-        dearest = 0.0
+        costs = []
         by_key = {str((it.get("metadata") or {}).get("key")): it for it in items}
         for i, (_, _, slot) in enumerate(batch):
             it = by_key.get(str(i)) or (items[i] if i < len(items) else {})
             if it.get("response"):
                 usd = self._cost(model, it["response"])
                 self.spent += usd
-                dearest = max(dearest, usd)
+                costs.append(usd)
                 self._resolve(slot, _Response(200, it["response"]))
             else:
                 self._resolve(slot, _Response(500, text=json.dumps(it.get("error") or "no response in batch")))
-        if dearest:
-            self.dearest = dearest * GROWTH
+        if costs:
+            self.dearest = sum(costs) / len(costs) * GROWTH
         log.info("batch spend so far $%.3f of $%.2f", self.spent, self.budget)
 
     @staticmethod
