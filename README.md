@@ -3,7 +3,10 @@
 Keeps the two account owners (Owner A and Owner B) up to date on the retirement accounts without logging in to the broker.
 
 - **Swing alerts:** checks every 15 minutes from 9:45 to 3:45 ET, plus 4:15, on trading days. Emails only when a holding moves
-  sharply *relative to its sector* (so macro/sector days stay quiet), with a news summary from local Gemma.
+  sharply *relative to its sector* (so macro/sector days stay quiet), or by 8% or more on any day, with a news
+  summary from local Gemma.
+- **Agent plans:** an AI agent (Gemini 4 Neon by default) investigates each alert and emails a SELL / TRIM / HOLD plan.
+  Nothing is traded. Every plan is scored on paper against doing nothing, whether or not you follow it.
 - **Monthly recap:** on the 1st, the previous month's performance vs. S&P 500 / Nasdaq, with a short narrative.
 
 ## How it works
@@ -11,7 +14,7 @@ Keeps the two account owners (Owner A and Owner B) up to date on the retirement 
 ```
 launchd (every 15 min) → tick → due jobs
   check: yfinance prices (Massive + saved prices as backup; Finnhub live quotes in market hours)
-         → detector (abnormal return vs sector ETF, z-score) → news (SEC 8-K, Finnhub, Google News)
+         → detector (abnormal return vs sector ETF, z-score; or any move of 8%+) → news (SEC 8-K, Finnhub, Google News)
          → Gemma triage (JSON, validated) → alert email with the momentum rule's call
          → Neon agent investigates → plan email (sizing from code; you approve, nothing is traded)
   recap: prices → portfolio math → Gemma narrative (every number checked against facts) → recap email
@@ -54,8 +57,9 @@ cp portfolio.example.yaml portfolio.yaml   # your real holdings (git-ignored)
 
 Every alert email shows the **momentum rule** (`retire/momentum.py`: SELL a drop when the price is below its
 50-day average, otherwise HOLD; free). The **Gemini 4 Neon agent** then investigates every emailed alert
-(`escalation.every_alert`) and its plan follows in a second email; its brief includes the momentum call and the
-50-day average. The one-shot models (Claude Opus, Gemini, Jev, GPT-6.3 Astra via OpenRouter) are set
+(`escalation.every_alert`) and its plan follows in a second email. It is prompted as an active portfolio manager
+whose job is to beat simply holding, and its brief includes the momentum call, the 50-day average, risk flags, the
+market regime, cash and sector weights, other alerts that day, earnings dates and peer news. The one-shot models (Claude Opus, Gemini, Jev, GPT-6.3 Astra via OpenRouter) are set
 `live: false` since 2026-12-18, so they only run in backtests. Live calls are scored
 at 5 and 20 trading days by the learning loop (`retire learn --show`). Backtests use `retire evalset` (historical
 alerts, no news) and count a repeat SELL of a stock already sold as no trade.
@@ -78,6 +82,10 @@ alerts, no news) and count a repeat SELL of a stock already sold as no trade.
   the models may already know what happened next, so only `live` decisions are a clean test.
 - `decisions.enabled: true` in `config.yaml` asks the models automatically after each live alert
   (logged only; the email is unchanged).
+- `retire regime --dry-run` shows the monthly market regime (hold 100/75/50%) and 50-day buy-back emails.
+- Test the agent itself on past alerts: `retire evalset-news` adds the news known at each case's time to a test
+  db, `retire evalset-key` writes its answer key (dev/test split), and `retire --db data/evalset.db
+  agent-backtest --alert ...` runs the agent through Gemini's Batch API with a dollar cap (`--budget`).
 - Compare models on a bigger test set without touching the real log: `retire evalset` (every past big
   move -> data/eval.db), then `retire --db data/eval.db decide --models opus jev astra` and
   `retire --db data/eval.db backtest`. (A v2 prompt with base rates and a second probability was tried on
@@ -99,7 +107,7 @@ flowchart LR
     classDef gemma fill:#d4f0d4,stroke:#3a8a3a,color:#222
     classDef opus fill:#e4d7f5,stroke:#6b44a8,color:#222
 
-    T1([Swing check<br/>weekdays every 15 min<br/>09:45-15:45 and 16:15]):::trig --> D[Detector<br/>z >= 2.5 vs sector ETF<br/>and move >= 4%]:::code
+    T1([Swing check<br/>weekdays every 15 min<br/>09:45-15:45 and 16:15]):::trig --> D[Detector<br/>z >= 2.5 vs sector ETF<br/>and move >= 4%,<br/>or any move >= 8%]:::code
     D --> G[Gemma triage<br/>news summary, event tags,<br/>does news explain the move?]:::gemma
     D --> M[Momentum rule<br/>SELL a drop below<br/>its 50-day average]:::code
     M --> EA[/Email: alert/]:::code
@@ -109,9 +117,10 @@ flowchart LR
     X -- yes --> A[Agent, any model<br/>default Gemini 4 Neon<br/>up to 10 tool turns,<br/>sizing brief in prompt]:::opus
     A --> S[Sizing applied in code<br/>shares from the chosen method]:::code
     S --> EP[/Email: agent's plan<br/>you approve or reject;<br/>nothing is traded/]:::code
+    S --> PT[(Paper trade at the<br/>price when proposed)]:::code
 
     T2([Trend<br/>trading days 16:30]):::trig --> R[Market regime and buy-back]:::code --> ER[/Email: regime or buy-back/]:::code
-    T3([Learning<br/>weekdays 16:45]):::trig --> L[Score calls at 5 and 20 days;<br/>Opus writes lessons]:::opus --> PC[(Lessons for past_calls)]:::code
+    T3([Learning<br/>weekdays 16:45]):::trig --> L[Score calls at 5 and 20 days,<br/>plans and trades at 5/20/60;<br/>Opus writes lessons]:::opus --> PC[(Lessons for past_calls)]:::code
     T4([Weekly review<br/>Fridays 17:00]):::trig --> W[Risk numbers + Gemma note;<br/>limits can escalate]:::gemma --> EW[/Email: weekly review/]:::code
     W -. limit crossed .-> X
     T5([Monthly recap<br/>the 1st, 08:00]):::trig --> RC[Facts from code,<br/>narrative by Gemma]:::gemma --> EM[/Email: monthly recap/]:::code
@@ -123,6 +132,7 @@ Tools the agent can call (it chooses which, up to 10 turns):
 |---|---|
 | `price_history` | closes vs sector ETF and S&P 500; 5/20/60/250-day changes; distance from the 52-week high |
 | `news` | recent headlines (Google News, Finnhub) and 8-K/6-K filings |
+| `peer_news` | the closest peers' moves today, any earnings just reported (EPS and revenue vs estimates) and their headlines; peers from `config.yaml` `peers`, then Finnhub |
 | `sec_filings` | SEC 8-K/6-K filings, with what each item means |
 | `portfolio_risk` | weights, volatility, beta, VaR, share of risk, drawdown, sector weights |
 | `past_calls` | earlier calls by the agent and the one-shot models, their 5/20-day outcomes, and lessons |
@@ -147,17 +157,22 @@ unsure, or one holding over 35%. The weekly review also escalates a crossed limi
 35%, one sector 45%). The reasons are listed in the alert email and the agent's brief. Budget guards: $25 a
 month and 10 agent reviews a day.
 
-When you act on a plan, record the fill with `retire trades add`. From then on code tracks the opportunity
-cost: for a sale, what the shares would be worth had you kept them against the cash the sale raised (for a
-buy, value against cost). It is frozen at 5, 20 and 60 trading days by the daily learning job, and the
-monthly recap shows every acted-on plan with its effect so far.
+Every plan is tracked against doing nothing in two ways, kept apart:
+
+- **On paper, automatically:** each live plan is recorded as if followed at the price when it was proposed,
+  whether or not you act on it. This scores the agent's calls on their own.
+- **Your real trades:** when you act on a plan, record your fill with `retire trades add`.
+
+For both, code tracks the road not taken: for a sale, what the shares would be worth had you kept them against
+the cash the sale raised (for a buy, value against cost). It is frozen at 5, 20 and 60 trading days by the daily
+learning job. The monthly recap shows your trades and every plan on paper, with a total for all plans.
 
 ```bash
 .venv/bin/python -m retire plans                    # the agent's plans waiting for your answer
 .venv/bin/python -m retire plans 3                  # one plan in full
 .venv/bin/python -m retire plans approve 3          # or reject; records your answer, never trades
 .venv/bin/python -m retire trades add --plan 3 --price 100.00 --note "why"   # after you act on a plan at the broker
-.venv/bin/python -m retire trades                   # what each trade did for you at 5, 20, 60 days and now
+.venv/bin/python -m retire trades                   # your trades and every plan on paper vs doing nothing, 5/20/60 days and now
 .venv/bin/python -m retire trades note 1 "text"     # change a trade's note
 .venv/bin/python -m retire escalate --alert 4 --dry-run   # have the agent investigate a logged alert now
 .venv/bin/python -m retire weekly --dry-run         # the weekly risk review (Fridays 17:00 ET automatically)
