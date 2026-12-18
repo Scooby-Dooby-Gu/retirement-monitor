@@ -576,3 +576,34 @@ def test_gemini_explicit_cache_and_fallback(tmpdb):
     _, body = refused.sent[-1]
     assert "cachedContent" not in body and body["systemInstruction"] and body["tools"]   # fell back to implicit
     agent._GEMINI_CACHES.clear()
+
+
+def test_every_alert_sends_calm_moves_to_the_agent():
+    s = _settings(every_alert=True)
+    calm = {"llm": {"catalyst_type": "company_news", "confidence": "high", "explains_move": True, "event_tags": []}}
+    assert escalate.alert_reasons(s, _move(-5.0), calm, {"weight": 10}) == ["every move alert gets a review"]
+    assert "big move" in escalate.alert_reasons(s, _move(-8.0), calm, {"weight": 10})[0]   # real reasons come first
+
+
+def test_alert_email_shows_momentum_and_every_alert_goes_to_the_agent(tmpdb, monkeypatch):
+    from retire import decide, detector, jobs, notify, triage
+    s = _settings(every_alert=True)
+    s.raw["decisions"] = {"enabled": True, "in_email": True,
+                          "models": {"momentum": {"provider": "rule", "model": "drop_below_50d"},
+                                     "opus": {"provider": "anthropic", "model": "x", "live": False}}}
+    closes = _closes()
+    calm = {"llm": {"catalyst_type": "product", "company_specific": True, "confidence": "high", "explains_move": True,
+                    "event_tags": [], "headline": "h", "summary": "s"}, "sources": [], "items": []}
+    monkeypatch.setattr(detector, "analyze", lambda *a, **k: _move(-5.0))
+    monkeypatch.setattr(triage, "triage", lambda *a, **k: calm)
+    sent, ran = [], []
+    monkeypatch.setattr(notify, "deliver", lambda subject, html, **k: sent.append(html) or "sent")
+    monkeypatch.setattr(jobs, "escalate_alert", lambda settings, alert_id, reasons, closes: ran.append(reasons) or "ran")
+    summary = {"moves": [], "alerts": [], "errors": []}
+    jobs._check_one(s, "AAA", closes, {"AAA": {"weight": 10.0, "value": 1000.0, "qty": 150, "day_change": -50.0}},
+                    {"total_value": 20000.0, "day_change": -300.0}, summary, [], False)
+    assert ran == [["every move alert gets a review"]]
+    assert "The momentum rule" in sent[0]
+    with db.connect() as conn:
+        models = {r["model"] for r in conn.execute("SELECT model FROM decisions").fetchall()}
+    assert models == {"momentum", "news_prior"}       # no Opus one-shot asked

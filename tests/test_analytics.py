@@ -147,7 +147,7 @@ def test_alert_email_shows_model_calls(monkeypatch):
     html = notify.render("alert.html", move=move, name="Aaa", t=None, sources=[], calls=calls,
                          position={"day_change": -100.0, "value": 1000.0, "weight": 5.0},
                          snap={"total_value": 20000.0, "day_change": -300.0})
-    assert "Two calls: a momentum rule and Claude Opus" in html and "Momentum rule" in html and "Claude Opus 5.5" in html and "62% chance" in html
+    assert "Calls: Momentum rule" in html and "Momentum rule" in html and "Claude Opus 5.5" in html and "62% chance" in html
     assert "Guidance cut points" in html and "no answer this time" in html and "gives a call and odds" in html
     no_calls = notify.render("alert.html", move=move, name="Aaa", t=None, sources=[], calls=[],
                              position={"day_change": -100.0, "value": 1000.0, "weight": 5.0},

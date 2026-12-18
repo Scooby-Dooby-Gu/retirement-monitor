@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from . import analytics, db, decide, escalate, fmt, llmlog, news, news_prior, owners, papers, playbook, providers, signals, sizing
 from .config import Settings, env
+from .momentum import momentum_call
 from .portfolio import combined_holdings
 
 log = logging.getLogger(__name__)
@@ -395,6 +396,16 @@ class Toolbox:
 # Briefs
 # --------------------------------------------------------------------------------------------
 
+def momentum_line(c: dict) -> str:
+    """The live momentum rule's call on this alert (computed in code), with the 50-day average it uses."""
+    if c.get("ma50") is None or c["ma50"] != c["ma50"]:
+        return "\nMomentum rule: no call (fewer than 50 closes before today).\n"
+    m = momentum_call(c)
+    return (f"\nMomentum rule (fixed, no model; SELL a drop in a stock already below its 50-day average): "
+            f"{m['decision']}. 50-day average ${c['ma50']:.2f}; the price is "
+            f"{fmt.signed((c['price'] / c['ma50'] - 1) * 100, suffix='%')} versus it.\n")
+
+
 def alert_brief(c: dict, reasons: list[str], prior_line: str | None = None) -> str:
     """The escalated alert, built from decide.build_context (same facts the one-shot models see).
 
@@ -402,6 +413,7 @@ def alert_brief(c: dict, reasons: list[str], prior_line: str | None = None) -> s
     """
     return ("ESCALATED ALERT\nWhy it was escalated: " + "; ".join(reasons) + "\n\n" + decide.render_prompt(c)
             .replace("Decide: SELL the whole position now, or HOLD it.", "")
+            + momentum_line(c)
             + (f"\n{prior_line}\n" if prior_line else "")
             + "\nLook into it, then call submit_answer: SELL, TRIM or HOLD, with a plan.")
 

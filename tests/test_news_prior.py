@@ -1,7 +1,7 @@
 """News vs no-news base rate (retire/news_prior.py): the rule, logging, backfill, scoring, the Opus brief."""
 import pytest
 
-from retire import agent, db, learn, llmlog, news_prior, notify
+from retire import agent, db, decide, learn, llmlog, news_prior, notify
 
 from test_agent import ANSWER, FakeClient, _alert, _block, _closes, _settings
 
@@ -78,3 +78,19 @@ def test_opus_sees_the_lean_and_the_rule_is_logged_beside_it(tmpdb):
     with db.connect() as conn:
         rows = db.decisions_for(conn, alert["id"])
     assert rows["news_prior"]["decision"] == "SELL" and "opus_agent" in rows
+
+
+def test_agent_brief_carries_the_momentum_call_and_50_day_average(tmpdb):
+    s, closes = _settings(), _closes()
+    alert = _alert(tmpdb)
+    fake = FakeClient([([_block("tool_use", id="x", name="submit_answer", input=ANSWER)], "tool_use")])
+    agent.review_alert(s, alert, closes, ["big move"], client=fake)
+    brief = fake.sent[0]["messages"][0]["content"]
+    ctx = decide.build_context(s, alert, closes)
+    want = "SELL" if ctx["raw_pct"] < 0 and ctx["price"] < ctx["ma50"] else "HOLD"
+    assert f"Momentum rule (fixed, no model" in brief and f"): {want}." in brief
+    assert f"50-day average ${ctx['ma50']:.2f}" in brief
+
+
+def test_momentum_line_without_50_closes():
+    assert "no call" in agent.momentum_line({"ma50": float("nan")})

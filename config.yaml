@@ -87,10 +87,10 @@ decisions:
   brief: false                   # research brief in the one-shot prompts. Off since 2026-12-12: on 20 past alerts
                                  # it made Neon hold more (2 sells vs 9) without being more right
   models:
-    # Option 1: traditional momentum signal (no model, free): SELL a drop when the stock is already below
-    # its 50-day average. Option 2: Opus. Both are shown in every alert email.
+    # The alert email shows the momentum signal (no model, free): SELL a drop when the stock is already below
+    # its 50-day average. The Neon agent's plan follows in its own email (escalation.every_alert).
     momentum:    { provider: rule,                 model: drop_below_50d }
-    opus:        { provider: anthropic,            model: claude-opus-5-5, effort: high }
+    opus:        { provider: anthropic,            model: claude-opus-5-5, effort: high, live: false }   # off 2026-12-18: the Neon agent reviews every alert instead
     gemini_neon: { provider: gemini,               model: gemini-4-neon, effort: low, max_tokens: 4000, live: false }   # off in emails since 2026-12-11 (two options: momentum + Opus)
     jev:         { provider: openrouter_decisions, model: typesafe/jev-1.14, live: false }
     astra:       { provider: openrouter_chat,      model: openai/gpt-6.3-astra, effort: high, live: false }   # backtest only for now
@@ -104,6 +104,7 @@ decisions:
 # ---------------------------------------------------------------------------------------------
 escalation:
   enabled: true
+  every_alert: true               # 2026-12-18: the agent reviews every emailed move alert, not only escalated ones
   big_move_multiple: 2.0          # escalate moves of 2 x detector.min_abs_move_pct (4%) = 8% or more
   escalate_on_tags: [earnings_miss, guidance_cut, downgrade, lawsuit_or_regulator, accounting_problem,
                      deal_or_merger, exec_change, stock_offering_or_buyback]
@@ -115,7 +116,7 @@ escalation:
   var_jump_pct: 50.0              # flag (no escalation) when VaR rises this much in a week
   # Cost guards for tier 3. A skipped escalation is logged and shown in the email.
   monthly_budget_usd: 25.0
-  max_agent_runs_per_day: 6       # was 3; 29 holdings now
+  max_agent_runs_per_day: 10      # was 6; raised 2026-12-18 when the agent started reviewing every alert
 
 agent:                            # tier 3: a model with tools (retire/agent.py)
   provider: gemini                # gemini (Google's API directly), anthropic, or openrouter_chat (any tool-calling model)

@@ -17,6 +17,7 @@ from . import db, usage
 
 DEFAULTS = {
     "enabled": True,
+    "every_alert": False,          # True: every move alert that is emailed gets the agent, reasons or not
     "big_move_multiple": 2.0,
     "escalate_on_tags": ["earnings_miss", "guidance_cut", "downgrade", "lawsuit_or_regulator", "accounting_problem",
                          "deal_or_merger", "exec_change", "stock_offering_or_buyback"],
@@ -39,7 +40,7 @@ def cfg(settings) -> dict:
 
 
 def alert_reasons(settings, move, triage_result: dict, position: dict | None) -> list[str]:
-    """Plain-English reasons to send this alert to Opus. Empty list = Gemma's summary is enough."""
+    """Plain-English reasons to send this alert to the agent. Empty list = Gemma's summary is enough."""
     c = cfg(settings)
     if not c["enabled"]:
         return []
@@ -65,6 +66,8 @@ def alert_reasons(settings, move, triage_result: dict, position: dict | None) ->
     if position and position.get("weight", 0) >= c["max_holding_weight_pct"]:
         reasons.append(f"{move.ticker} is {position['weight']:.0f}% of the portfolio "
                        f"(limit {c['max_holding_weight_pct']:.0f}%)")
+    if not reasons and c["every_alert"]:
+        reasons.append("every move alert gets a review")
     return reasons
 
 
