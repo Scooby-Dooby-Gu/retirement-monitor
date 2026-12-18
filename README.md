@@ -10,8 +10,10 @@ Keeps the two account owners (Owner A and Owner B) up to date on the retirement 
 
 ```
 launchd (every 15 min) → tick → due jobs
-  check: yfinance prices → detector (abnormal return vs sector ETF, z-score) → news (SEC 8-K, Finnhub, Google News)
-         → Gemma triage (JSON, validated) → alert email
+  check: yfinance prices (Massive + saved prices as backup; Finnhub live quotes in market hours)
+         → detector (abnormal return vs sector ETF, z-score) → news (SEC 8-K, Finnhub, Google News)
+         → Gemma triage (JSON, validated) → alert email with the momentum rule's call
+         → Neon agent investigates → plan email (sizing from code; you approve, nothing is traded)
   recap: prices → portfolio math → Gemma narrative (every number checked against facts) → recap email
 ```
 
@@ -48,11 +50,13 @@ cp portfolio.example.yaml portfolio.yaml   # your real holdings (git-ignored)
 .venv/bin/python -m pytest -q
 ```
 
-## Momentum rule and the second opinion
+## Momentum rule and the agent's plan
 
-Every alert email shows two calls: the **momentum rule** (`retire/momentum.py`: SELL a drop when the price is
-below its 50-day average, otherwise HOLD; free) and **Claude Opus**. Gemini, Jev and GPT-6.3 Astra (via
-OpenRouter, `provider: openrouter_chat`) are set `live: false`, so they only run in backtests. Live calls are scored
+Every alert email shows the **momentum rule** (`retire/momentum.py`: SELL a drop when the price is below its
+50-day average, otherwise HOLD; free). The **Gemini 4 Neon agent** then investigates every emailed alert
+(`escalation.every_alert`) and its plan follows in a second email; its brief includes the momentum call and the
+50-day average. The one-shot models (Claude Opus, Gemini, Jev, GPT-6.3 Astra via OpenRouter) are set
+`live: false` since 2026-12-18, so they only run in backtests. Live calls are scored
 at 5 and 20 trading days by the learning loop (`retire learn --show`). Backtests use `retire evalset` (historical
 alerts, no news) and count a repeat SELL of a stock already sold as no trade.
 
@@ -61,7 +65,7 @@ alerts, no news) and count a repeat SELL of a stock already sold as no trade.
 ```bash
 .venv/bin/python -m retire prices --csv      # daily open/high/low/close since 2026-09-30 -> ohlc table (+ data/prices_ohlc.csv)
 .venv/bin/python -m retire risk              # volatility, beta, 95% VaR/CVaR, drawdown, risk contribution
-.venv/bin/python -m retire decide            # ask the live models (momentum rule + Opus) for SELL/HOLD on every alert
+.venv/bin/python -m retire decide            # ask the live models (now the momentum rule only) for SELL/HOLD on every alert
 .venv/bin/python -m retire decide --show     # read the logged decisions and reasoning
 .venv/bin/python -m retire backtest          # score them at 1, 5 and 20 trading days and rank the models
 ```
@@ -85,7 +89,7 @@ alerts, no news) and count a repeat SELL of a stock already sold as no trade.
 
 ## Process flow
 
-Who does each step: gray = code only, green = Gemma (local), purple = a paid model (the agent runs on any tool-calling model, Gemini 4 Neon by default; one-shot calls and lessons use Claude Opus), yellow = trigger.
+Who does each step: gray = code only, green = Gemma (local), purple = a paid model (the agent runs on any tool-calling model, Gemini 4 Neon by default; lessons use Claude Opus), yellow = trigger.
 `launchd` runs `retire tick` every 15 minutes; times are Eastern.
 
 ```mermaid
@@ -98,12 +102,11 @@ flowchart LR
     T1([Swing check<br/>weekdays every 15 min<br/>09:45-15:45 and 16:15]):::trig --> D[Detector<br/>z >= 2.5 vs sector ETF<br/>and move >= 4%]:::code
     D --> G[Gemma triage<br/>news summary, event tags,<br/>does news explain the move?]:::gemma
     D --> M[Momentum rule<br/>SELL a drop below<br/>its 50-day average]:::code
-    D --> O1[Opus one-shot<br/>SELL / HOLD with<br/>the trend brief]:::opus
     M --> EA[/Email: alert/]:::code
-    O1 --> EA
     G --> EA
-    G --> X{Escalate?<br/>move >= 8%, serious tag,<br/>Gemma unsure, limit crossed}:::code
-    X -- yes --> A[Agent, any model<br/>default Gemini 4 Neon<br/>up to 10 tool turns,<br/>research brief in prompt]:::opus
+    G --> X{Agent review?<br/>every emailed alert<br/>every_alert: true}:::code
+    M -. momentum call<br/>in the brief .-> A
+    X -- yes --> A[Agent, any model<br/>default Gemini 4 Neon<br/>up to 10 tool turns,<br/>sizing brief in prompt]:::opus
     A --> S[Sizing applied in code<br/>shares from the chosen method]:::code
     S --> EP[/Email: agent's plan<br/>you approve or reject;<br/>nothing is traded/]:::code
 
@@ -122,7 +125,7 @@ Tools the agent can call (it chooses which, up to 10 turns):
 | `news` | recent headlines (Google News, Finnhub) and 8-K/6-K filings |
 | `sec_filings` | SEC 8-K/6-K filings, with what each item means |
 | `portfolio_risk` | weights, volatility, beta, VaR, share of risk, drawdown, sector weights |
-| `past_calls` | earlier calls by the agent, Opus and the other models, their 5/20-day outcomes, and lessons |
+| `past_calls` | earlier calls by the agent and the one-shot models, their 5/20-day outcomes, and lessons |
 | `sizing` | shares to sell per method: cap_to_limit, sector_cap, risk_budget, inverse_volatility (also `_fast`, `_downside`), var_limit, vol_spike, tolerance_band, scale_out_25/33/50, exit |
 | `trend_signals` | trend strength (Lemperiere et al. 2014) and a turning-point flag (Wood et al. 2021): readings, not rules |
 | `read_paper` | the research library behind the brief ([PAPERS.md](PAPERS.md)): citation, key finding and full-text sections (`retire papers`) |
@@ -134,12 +137,15 @@ Tools the agent can call (it chooses which, up to 10 turns):
 tier 1  code, every 15 min   prices, detector, risk numbers, limits
 tier 2  Gemma, each alert    news summary + event tags (earnings miss, guidance cut, downgrade, ...);
         and weekly review    weekly note on what changed in the portfolio's risk
-tier 3  agent, if escalated  looks things up with tools, proposes SELL / TRIM / HOLD and a plan; you approve
+tier 3  agent, each alert    looks things up with tools, proposes SELL / TRIM / HOLD and a plan; you approve
+        and limits crossed
 ```
 
-Escalation is decided in code (`config.yaml` `escalation`): a move of 8% or more (2 x the 4% alert
-threshold), a serious news tag, Gemma unsure, or a limit crossed (1-day VaR 4%, one holding 35%, one sector
-45%). Budget guards: $25 a month and 3 agent reviews a day.
+The agent reviews every emailed alert (`config.yaml` `escalation.every_alert: true`). With it set to false, only
+escalations go to the agent: a move of 8% or more (2 x the 4% alert threshold), a serious news tag, Gemma
+unsure, or one holding over 35%. The weekly review also escalates a crossed limit (1-day VaR 4%, one holding
+35%, one sector 45%). The reasons are listed in the alert email and the agent's brief. Budget guards: $25 a
+month and 10 agent reviews a day.
 
 When you act on a plan, record the fill with `retire trades add`. From then on code tracks the opportunity
 cost: for a sale, what the shares would be worth had you kept them against the cash the sale raised (for a

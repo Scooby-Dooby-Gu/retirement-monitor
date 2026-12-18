@@ -718,6 +718,11 @@ erDiagram
 
 ## 11. Three tiers: code, Gemma, Opus (added 2026-12-11)
 
+> Update 2026-12-18: tier 3 now runs on Gemini 4 Neon (`agent.provider: gemini`) and reviews every emailed move
+> alert (`escalation.every_alert: true`, at most 10 a day); its brief carries the momentum rule's call and the
+> 50-day average. The Opus one-shot is off for live alerts (`live: false`), so the alert email shows the momentum
+> call only. Opus still writes the lessons. The text below describes the setup as first built.
+
 The monitor works in three tiers, each more capable and more expensive than the one before.
 
 | Tier | Who | When | What it does |
