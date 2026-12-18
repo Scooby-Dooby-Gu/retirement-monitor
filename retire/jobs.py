@@ -60,6 +60,7 @@ def _check_one(settings: Settings, ticker: str, closes, positions: dict, snap: d
         closes, ticker, settings.benchmark(ticker),
         z_threshold=d["z_threshold"], min_abs_move_pct=d["min_abs_move_pct"],
         beta_lookback_days=d["beta_lookback_days"], vol_lookback_days=d["vol_lookback_days"],
+        big_move_pct=d.get("big_move_pct"),
     )
     if move is None:
         return
@@ -77,7 +78,9 @@ def _check_one(settings: Settings, ticker: str, closes, positions: dict, snap: d
             return
 
     result = triage.triage(move, settings.name(ticker), settings.llm, settings.triage)
-    suppressed = triage.should_suppress(result, settings.triage)
+    # A move caught only by the raw-move rule (detector.big_move_pct) is usually a sector move, so the
+    # "it's sector/macro news" suppression would always hold it back. Send it anyway.
+    suppressed = triage.should_suppress(result, settings.triage) and not move.big_move
     t = result.get("llm")
     calls = []
     # Tier 2 -> 3: fixed rules decide whether Opus takes a closer look (after this email goes out).

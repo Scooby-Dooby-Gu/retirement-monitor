@@ -3,8 +3,10 @@
 abnormal return = stock return - beta * benchmark return
 z = abnormal return / std(recent abnormal returns)
 
-A holding is flagged only when |z| is large AND the raw move is large, so a day
+A holding is flagged when |z| is large AND the raw move is large, so a day
 where all of software falls 5% together doesn't fire, but one stock falling 12% does.
+It is also flagged, whatever its z, when the raw move reaches big_move_pct (if set), so a
+very volatile stock falling 10% with its sector still gets a look (big_move=True).
 """
 from __future__ import annotations
 
@@ -26,13 +28,15 @@ class Move:
     abnormal_pct: float
     z: float
     flagged: bool
+    big_move: bool = False   # flagged by the raw-move rule alone, not by z
 
     def to_dict(self) -> dict:
         return asdict(self)
 
 
 def analyze(closes: pd.DataFrame, ticker: str, benchmark: str, *, z_threshold: float, min_abs_move_pct: float,
-            beta_lookback_days: int = 250, vol_lookback_days: int = 60) -> Move | None:
+            beta_lookback_days: int = 250, vol_lookback_days: int = 60,
+            big_move_pct: float | None = None) -> Move | None:
     pair = closes[[ticker, benchmark]].dropna()
     if len(pair) < vol_lookback_days + 2:
         return None
@@ -49,6 +53,8 @@ def analyze(closes: pd.DataFrame, ticker: str, benchmark: str, *, z_threshold: f
     abnormal = float(today[ticker] - beta * today[benchmark])
     z = abnormal / sigma if sigma > 0 else 0.0
     raw_pct = float(today[ticker]) * 100
+    z_hit = bool(np.isfinite(z)) and abs(z) >= z_threshold and abs(raw_pct) >= min_abs_move_pct
+    big_hit = big_move_pct is not None and big_move_pct > 0 and abs(raw_pct) >= big_move_pct
 
     return Move(
         ticker=ticker,
@@ -60,5 +66,6 @@ def analyze(closes: pd.DataFrame, ticker: str, benchmark: str, *, z_threshold: f
         beta=round(beta, 2),
         abnormal_pct=round(abnormal * 100, 2),
         z=round(z, 2) if np.isfinite(z) else 0.0,
-        flagged=abs(z) >= z_threshold and abs(raw_pct) >= min_abs_move_pct,
+        flagged=z_hit or big_hit,
+        big_move=big_hit and not z_hit,
     )

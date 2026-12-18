@@ -34,6 +34,25 @@ def test_small_move_is_not_flagged_even_if_unusual():
     assert not m.flagged
 
 
+def test_big_raw_move_is_flagged_even_with_sector():
+    df = _closes(-0.10, -0.08)  # most of the drop is the sector, so z is small
+    assert not _analyze(df).flagged
+    m = detector.analyze(df, "XYZ", "BEN", z_threshold=2.5, min_abs_move_pct=4.0, big_move_pct=8.0)
+    assert m.flagged and m.big_move
+
+
+def test_big_move_rule_off_or_below_threshold():
+    df = _closes(-0.07, -0.06)
+    assert not detector.analyze(df, "XYZ", "BEN", z_threshold=2.5, min_abs_move_pct=4.0, big_move_pct=8.0).flagged
+    assert not detector.analyze(_closes(-0.10, -0.08), "XYZ", "BEN", z_threshold=2.5,
+                                min_abs_move_pct=4.0, big_move_pct=0).flagged
+
+
+def test_z_alert_is_not_marked_big_move():
+    m = detector.analyze(_closes(-0.12, 0.0), "XYZ", "BEN", z_threshold=2.5, min_abs_move_pct=4.0, big_move_pct=8.0)
+    assert m.flagged and not m.big_move
+
+
 def test_triage_check_rejects_bad_output():
     items = [Item("headline", "A", "X", "", "u")]
     check = triage._check(items)

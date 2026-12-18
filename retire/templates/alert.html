@@ -15,7 +15,7 @@
   <td style="padding:10px;background:#faf9f6;border-radius:8px;" width="33%">
     <div style="color:#6b6760;font-size:12px;">Sector ({{ move.benchmark }})</div>
     <div style="font-size:20px;font-weight:650;color:{{ color(move.benchmark_pct) }};">{{ move.benchmark_pct | pct }}</div>
-    <div style="color:#6b6760;font-size:12px;">{{ '%.1f' % (move.z | abs) }}× a typical day</div>
+    <div style="color:#6b6760;font-size:12px;">{{ '%.1f' % (move.z | abs) }}× a typical day</div>{% if move.big_move %}<div style="color:#6b6760;font-size:12px;">Sent because it moved {{ '%.0f' % (move.raw_pct | abs) }}%, though most of it matches its sector</div>{% endif %}
   </td>
   <td width="8"></td>
   <td style="padding:10px;background:#faf9f6;border-radius:8px;" width="33%">
