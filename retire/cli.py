@@ -363,7 +363,7 @@ def cmd_trades(settings, args) -> None:
     from . import trades
 
     words = list(args.words)
-    action = words.pop(0) if words and words[0] in ("list", "add", "note") else "list"
+    action = words.pop(0) if words and words[0] in ("list", "add", "note", "paper") else "list"
     today = datetime.now(settings.tz).date().isoformat()
     with db.connect() as conn:
         if action == "add":
@@ -404,13 +404,28 @@ def cmd_trades(settings, args) -> None:
             print(f"Note saved on trade #{words[0]}.")
             return
     closes = _closes_for(settings, args)
+    added = trades.paper_backfill(settings.tz, closes)
+    if action == "paper":
+        print(f"Added {len(added)} paper trade{'' if len(added) == 1 else 's'} for plans that had none.")
     trades.mark(closes)
-    rows = trades.report(settings, closes)
-    if not rows:
-        print("No trades recorded yet. After a trade: retire trades add --plan N --price P")
+    real = trades.report(settings, closes, kind="real")
+    paper = trades.by_plan(trades.report(settings, closes, kind="paper"))
+    if not real and not paper:
+        print("No trades or plans yet. After a trade: retire trades add --plan N --price P")
         return
-    print("What each trade did for you: + means it helped, - means keeping still would have been better.")
-    for r in rows:
+
+    def effects(m_for):
+        out = []
+        for h in trades.HORIZONS:
+            m = m_for(h)
+            out.append(f"{h}d {fmt.signed_money(m['effect'])}" if m else f"{h}d –")
+        return out
+
+    print("+ means the trade helped against doing nothing; - means doing nothing would have been better.")
+    print("\nYOUR TRADES (your fills)")
+    if not real:
+        print("  None recorded yet. After a trade: retire trades add --plan N --price P")
+    for r in real:
         plan = (f" (plan #{r['plan_id']}" + (f" {r['plan_decision']}" if r["plan_decision"] else "") + ")"
                 if r["plan_id"] else "")
         verb = "sold" if r["action"] == "sell" else "bought"
@@ -431,7 +446,28 @@ def cmd_trades(settings, args) -> None:
             print(f"    latest ({m['date']}): ${m['close']:,.2f} ({fmt.pct(m['stock_pct'])}), "
                   f"{'kept' if r['action'] == 'sell' else 'now'} worth {fmt.money(m['value'])}, "
                   f"effect {fmt.signed_money(m['effect'])}")
-    print(f"\nAll trades together, at the latest close: {fmt.signed_money(trades.total_effect(rows))}")
+    if real:
+        print(f"\nYour trades together, at the latest close: {fmt.signed_money(trades.total_effect(real))}")
+
+    print("\nEVERY AGENT PLAN ON PAPER (as if followed at the price when proposed, whether or not you did)")
+    if not paper:
+        print("  No plans with sell or buy steps yet.")
+    for g in paper:
+        verb = "sell" if g["action"] == "sell" else "buy"
+        status = {"approved": "you acted", "rejected": "you passed", "pending": "no answer yet"}.get(
+            g["plan_status"] or "", g["plan_status"] or "")
+        latest = (f", now {fmt.signed_money(g['latest']['effect'])} (stock {fmt.pct(g['latest']['stock_pct'])})"
+                  if g["latest"] else "")
+        print(f"  #{g['plan_id']} {g['date']} {g['agent']} {g['plan_decision'] or ''}: {verb} {g['shares']:g} "
+              f"{g['ticker']} @ ${g['price']:,.2f} [{status}]  " + ", ".join(effects(g['marks'].get)) + latest)
+    if paper:
+        sc = trades.scorecard(paper)
+        print("\n  Scorecard vs doing nothing:")
+        for h in (*trades.HORIZONS, "latest"):
+            c = sc[h]
+            label = f"{h} days" if h != "latest" else "latest"
+            print(f"    {label:>8}: " + (f"{c['helped']} of {c['n']} plans helped, total {fmt.signed_money(c['effect'])}"
+                                         if c["n"] else "no plan has got this far yet"))
 
 
 def cmd_escalate(settings, args) -> None:
@@ -690,10 +726,11 @@ def main(argv: list[str] | None = None) -> None:
                     help="nothing = pending plans; N = one plan in full; approve N / reject N = record your answer")
     pl.add_argument("--all", action="store_true", help="include approved and rejected plans")
     pl.add_argument("--note", help="why (saved with your answer)")
-    td = sub.add_parser("trades", help="trades you made on a plan and their opportunity cost since (nothing is traded)")
-    td.add_argument("words", nargs="*", metavar="[add|note N TEXT]",
-                    help="nothing = every trade with what it did for you at 5, 20, 60 days and now; "
-                         "add = record one; note N TEXT = set a trade's note")
+    td = sub.add_parser("trades", help="your trades and every agent plan on paper, against doing nothing (nothing is traded)")
+    td.add_argument("words", nargs="*", metavar="[add|note N TEXT|paper]",
+                    help="nothing = your trades and every agent plan on paper, each against doing nothing at "
+                         "5, 20, 60 days and now; add = record one of yours; note N TEXT = set a trade's note; "
+                         "paper = paper-track any plan that has none (also done daily)")
     td.add_argument("--plan", type=int, help="add: the plan you acted on (alone: records all its steps)")
     td.add_argument("--price", action="append", metavar="[TICKER=]PRICE", help="add: fill price per share")
     td.add_argument("--date", help="add: trade date YYYY-MM-DD (default: today)")

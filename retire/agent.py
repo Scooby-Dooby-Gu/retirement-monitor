@@ -784,8 +784,20 @@ def review_alert(settings: Settings, alert, closes: pd.DataFrame, reasons: list[
                                     "raw": json.dumps(plan), "seconds": out["seconds"]})
             if "news_prior" not in db.decisions_for(conn, alert["id"]):
                 news_prior.record(conn, alert["id"], alert["raw_pct"], alert["triage"], mode=mode)
+    if mode == "live":
+        _paper(settings, plan_id)
     tracing.export(settings, plan_id)   # to Phoenix if it's running; never raises
     return out | {"plan_id": plan_id, "plan": plan}
+
+
+def _paper(settings: Settings, plan_id: int) -> None:
+    """Score the plan as if followed at the price when proposed (see trades.py). Never fails the plan."""
+    try:
+        from . import trades
+        with db.connect() as conn:
+            trades.paper_from_plan(conn, db.get_plan(conn, plan_id), settings.tz)
+    except Exception:  # noqa: BLE001
+        log.exception("paper trades for plan %s failed", plan_id)
 
 
 def review_portfolio(settings: Settings, review: dict, closes: pd.DataFrame, reasons: list[str], client=None) -> dict:
@@ -799,6 +811,7 @@ def review_portfolio(settings: Settings, review: dict, closes: pd.DataFrame, rea
                              "run_ref": out["run_ref"]}   # its turns in the model-call log: ref = run_ref + ":turnN"
     with db.connect() as conn:
         plan_id = db.save_plan(conn, "weekly", None, None, a.decision, a.p_lower, plan, out["tool_log"])
+    _paper(settings, plan_id)
     tracing.export(settings, plan_id)   # to Phoenix if it's running; never raises
     return out | {"plan_id": plan_id, "plan": plan}
 

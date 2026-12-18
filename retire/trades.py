@@ -1,7 +1,13 @@
-"""Trades you actually made, usually on an agent plan, and what each one did for you since.
+"""Trades on agent plans, real and paper, and what each one did against doing nothing.
 
-Nothing here trades. You record a trade after placing it at the broker (`retire trades add`), with an
-optional note. From then on code tracks the road not taken:
+Nothing here trades. Two kinds of rows live in the trades table:
+
+- real: a trade you made at the broker, recorded by hand with your fill price (`retire trades add`);
+- paper: every live agent plan, recorded automatically when it is saved, as if it had been followed at the
+  price when it was proposed (the price the sizing used). This scores the agent's calls whether or not you
+  act on them. `retire trades paper` backfills any plan that has none.
+
+For both, code tracks the road not taken:
 
 - a sale: what the shares sold would be worth had you kept them, against the cash the sale raised;
 - a buy: what the shares bought are worth now, against what they cost.
@@ -14,25 +20,31 @@ assumed to sit as cash.
 """
 from __future__ import annotations
 
+import json
+
 import pandas as pd
 
 from . import db
 from .config import Settings
 
 HORIZONS = (5, 20, 60)
+KINDS = ("real", "paper")
 
 
 def add(conn, *, date: str, account: str, ticker: str, action: str, shares: float, price: float,
-        plan_id: int | None = None, note: str = "") -> int:
+        plan_id: int | None = None, note: str = "", kind: str = "real") -> int:
     action = action.lower()
     if action not in ("sell", "buy"):
         raise ValueError("action must be sell or buy")
+    if kind not in KINDS:
+        raise ValueError("kind must be real or paper")
     if shares <= 0 or price <= 0:
         raise ValueError("shares and price must be positive")
     cur = conn.execute(
-        "INSERT INTO trades(created_at, date, account, ticker, action, shares, price, plan_id, note)"
-        " VALUES (?,?,?,?,?,?,?,?,?)",
-        (db.now_iso(), date, account, ticker.upper(), action, float(shares), float(price), plan_id, note or ""))
+        "INSERT INTO trades(created_at, date, account, ticker, action, shares, price, plan_id, note, kind)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (db.now_iso(), date, account, ticker.upper(), action, float(shares), float(price), plan_id, note or "",
+         kind))
     return cur.lastrowid
 
 
@@ -40,27 +52,86 @@ SELL_ACTIONS = ("sell", "trim", "reduce")
 BUY_ACTIONS = ("buy", "add")
 
 
-def from_plan(conn, plan_row, prices: dict[str, float], date: str, note: str = "") -> list[int]:
-    """Record every sell/buy step of a plan as done at the given fill prices (ticker -> price). Returns trade ids."""
-    import json
-
+def _steps(plan_row, *, strict: bool) -> list[dict]:
+    """The plan's sell/buy steps with share counts: [{ticker, action, shares, account}]. With strict, a trading
+    step that names no single account is an error; otherwise it is skipped (paper tracking never fails a plan)."""
     p = json.loads(plan_row["plan"])
     letters = p.get("accounts") or {}
-    ids = []
+    out = []
     for s in p["plan"]["steps"]:
         act = (s.get("action") or "").lower()
         action = "sell" if act in SELL_ACTIONS else "buy" if act in BUY_ACTIONS else None
         if action is None or not s.get("shares"):
             continue
         if not s.get("account") or s["account"] not in letters:
-            raise ValueError(f"plan #{plan_row['id']} step for {s['ticker']} names no single account; "
-                             "record it with `retire trades add`")
+            if strict:
+                raise ValueError(f"plan #{plan_row['id']} step for {s['ticker']} names no single account; "
+                                 "record it with `retire trades add`")
+            continue
+        out.append({"ticker": s["ticker"], "action": action, "shares": float(s["shares"]),
+                    "account": letters[s["account"]]})
+    return out
+
+
+def from_plan(conn, plan_row, prices: dict[str, float], date: str, note: str = "") -> list[int]:
+    """Record every sell/buy step of a plan as done at the given fill prices (ticker -> price). Returns trade ids."""
+    ids = []
+    for s in _steps(plan_row, strict=True):
         if s["ticker"] not in prices:
             raise ValueError(f"no fill price for {s['ticker']}")
-        ids.append(add(conn, date=date, account=letters[s["account"]], ticker=s["ticker"], action=action,
-                       shares=float(s["shares"]), price=prices[s["ticker"]], plan_id=plan_row["id"], note=note))
+        ids.append(add(conn, date=date, account=s["account"], ticker=s["ticker"], action=s["action"],
+                       shares=s["shares"], price=prices[s["ticker"]], plan_id=plan_row["id"], note=note))
     if not ids:
         raise ValueError(f"plan #{plan_row['id']} has no sell or buy steps with share counts")
+    return ids
+
+
+def plan_agent(plan_row) -> str:
+    """Which agent wrote the plan, short name, e.g. Neon (plans before the any-model agent were all Opus)."""
+    p = json.loads(plan_row["plan"])
+    return (p.get("agent") or "Claude Opus").split()[-1]
+
+
+def plan_date(plan_row, tz) -> str:
+    """The plan's market date, YYYY-MM-DD, in the exchange's time zone."""
+    ts = pd.Timestamp(plan_row["created_at"])
+    ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts
+    return ts.tz_convert(tz).strftime("%Y-%m-%d")
+
+
+def proposal_price(plan_row, ticker: str, closes: pd.DataFrame | None, date: str) -> float | None:
+    """The price when the plan was proposed: the one its sizing used, else that day's close (older plans)."""
+    sized = (json.loads(plan_row["plan"]).get("sizing") or {}).get(ticker) or {}
+    if sized.get("price"):
+        return float(sized["price"])
+    px = _series(closes, ticker) if closes is not None else None
+    i = None if px is None else _start_index(px, date)
+    return float(px.iloc[i]) if i is not None else None
+
+
+def paper_from_plan(conn, plan_row, tz, closes: pd.DataFrame | None = None) -> list[int]:
+    """Record the plan as if it had been followed at the price when proposed (kind 'paper'). Does nothing if the
+    plan already has paper trades, or has no sell/buy steps. Returns the new trade ids."""
+    if conn.execute("SELECT 1 FROM trades WHERE plan_id = ? AND kind = 'paper'", (plan_row["id"],)).fetchone():
+        return []
+    date = plan_date(plan_row, tz)
+    ids = []
+    for s in _steps(plan_row, strict=False):
+        price = proposal_price(plan_row, s["ticker"], closes, date)
+        if price is None:
+            continue
+        ids.append(add(conn, date=date, account=s["account"], ticker=s["ticker"], action=s["action"],
+                       shares=s["shares"], price=price, plan_id=plan_row["id"], kind="paper",
+                       note=f"{plan_agent(plan_row)} plan #{plan_row['id']} {plan_row['decision'] or ''}".strip()))
+    return ids
+
+
+def paper_backfill(tz, closes: pd.DataFrame | None = None) -> list[int]:
+    """Paper trades for every plan that has none yet. Returns the new trade ids."""
+    ids = []
+    with db.connect() as conn:
+        for plan in db.list_plans(conn):
+            ids += paper_from_plan(conn, plan, tz, closes)
     return ids
 
 
@@ -109,8 +180,10 @@ def _effect(t, close: float) -> dict:
     return {"close": close, "value": value, "effect": effect, "stock_pct": (close / t["price"] - 1) * 100}
 
 
-def report(settings: Settings | None, closes: pd.DataFrame, as_of: str | None = None) -> list[dict]:
-    """Every recorded trade up to `as_of` (default: all), with its frozen marks and its effect at the latest close."""
+def report(settings: Settings | None, closes: pd.DataFrame, as_of: str | None = None,
+           kind: str | None = None) -> list[dict]:
+    """Every recorded trade up to `as_of` (default: all), with its frozen marks and its effect at the latest close.
+    kind: 'real' or 'paper' for one kind only (default: both)."""
     owners = {p.account: p.owner for p in settings.positions} if settings else {}
     end = pd.Timestamp(as_of) if as_of else None
     out = []
@@ -118,6 +191,8 @@ def report(settings: Settings | None, closes: pd.DataFrame, as_of: str | None = 
         trades = conn.execute("SELECT * FROM trades ORDER BY date, id").fetchall()
         for t in trades:
             if end is not None and pd.Timestamp(t["date"]) > end:
+                continue
+            if kind and t["kind"] != kind:
                 continue
             plan = db.get_plan(conn, t["plan_id"]) if t["plan_id"] else None
             marks = {r["horizon"]: _effect(t, r["close"]) | {"date": r["date"]}
@@ -134,7 +209,8 @@ def report(settings: Settings | None, closes: pd.DataFrame, as_of: str | None = 
                 "owner": owners.get(t["account"], t["account"]), "ticker": t["ticker"], "action": t["action"],
                 "shares": t["shares"], "price": t["price"], "amount": t["shares"] * t["price"],
                 "plan_id": t["plan_id"], "plan_decision": plan["decision"] if plan else None,
-                "note": t["note"] or "", "marks": marks, "latest": latest,
+                "plan_status": plan["status"] if plan else None, "agent": plan_agent(plan) if plan else None,
+                "kind": t["kind"], "note": t["note"] or "", "marks": marks, "latest": latest,
             })
     return out
 
@@ -147,8 +223,9 @@ def by_plan(rows: list[dict]) -> list[dict]:
     """Trades grouped by plan (one row per plan, or per trade when it has none), effects summed."""
     groups: dict = {}
     for r in rows:
-        key = ("plan", r["plan_id"]) if r["plan_id"] else ("trade", r["id"])
+        key = (r["kind"], "plan", r["plan_id"]) if r["plan_id"] else (r["kind"], "trade", r["id"])
         g = groups.setdefault(key, {"plan_id": r["plan_id"], "plan_decision": r["plan_decision"],
+                                    "plan_status": r["plan_status"], "agent": r["agent"], "kind": r["kind"],
                                     "date": r["date"], "ticker": r["ticker"], "action": r["action"],
                                     "price": r["price"], "shares": 0.0, "amount": 0.0, "notes": [],
                                     "marks": {}, "latest": None, "accounts": []})
@@ -168,3 +245,14 @@ def by_plan(rows: list[dict]) -> list[dict]:
             acc["effect"] += r["latest"]["effect"]
             g["latest"] = acc
     return list(groups.values())
+
+
+def scorecard(groups: list[dict]) -> dict:
+    """Paper plans summed against doing nothing: per horizon (only plans that have reached it) and at the latest
+    close. {horizon or 'latest': {n, helped, effect}}. A plan 'helped' if following it beat doing nothing."""
+    out = {}
+    for h in (*HORIZONS, "latest"):
+        ms = [g["latest"] if h == "latest" else g["marks"].get(h) for g in groups]
+        ms = [m for m in ms if m]
+        out[h] = {"n": len(ms), "helped": sum(m["effect"] > 0 for m in ms), "effect": sum(m["effect"] for m in ms)}
+    return out

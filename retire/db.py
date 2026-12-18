@@ -124,7 +124,7 @@ CREATE TABLE IF NOT EXISTS call_scores (  -- learning loop: each call checked at
     correct     INTEGER NOT NULL,     -- SELL and stock lower, or HOLD and not lower
     PRIMARY KEY (decision_id, horizon)
 );
-CREATE TABLE IF NOT EXISTS trades (       -- trades you made at the broker (usually on a plan), recorded by hand
+CREATE TABLE IF NOT EXISTS trades (       -- real trades you made (by hand) and paper trades for every plan (automatic)
     id         INTEGER PRIMARY KEY,
     created_at TEXT NOT NULL,
     date       TEXT NOT NULL,         -- trade date, YYYY-MM-DD
@@ -134,7 +134,8 @@ CREATE TABLE IF NOT EXISTS trades (       -- trades you made at the broker (usua
     shares     REAL NOT NULL,
     price      REAL NOT NULL,         -- fill price per share
     plan_id    INTEGER REFERENCES plans(id),
-    note       TEXT
+    note       TEXT,
+    kind       TEXT NOT NULL DEFAULT 'real'   -- real (your fill) | paper (a plan as if followed when proposed)
 );
 CREATE TABLE IF NOT EXISTS trade_marks (  -- each trade's close 5, 20 and 60 trading days later, frozen once passed
     trade_id INTEGER NOT NULL REFERENCES trades(id),
@@ -159,6 +160,8 @@ def _migrate(conn) -> None:
         conn.execute("ALTER TABLE decisions ADD COLUMN p_lag_market REAL")
     if "sell_fraction" not in cols:   # share of the position a SELL/TRIM plan sells (agent), for the backtest
         conn.execute("ALTER TABLE decisions ADD COLUMN sell_fraction REAL")
+    if "kind" not in {r[1] for r in conn.execute("PRAGMA table_info(trades)")}:   # paper trades, 2026-12-18
+        conn.execute("ALTER TABLE trades ADD COLUMN kind TEXT NOT NULL DEFAULT 'real'")
 
 
 def now_iso() -> str:
