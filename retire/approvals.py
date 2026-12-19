@@ -32,7 +32,7 @@ import struct
 import time
 from datetime import datetime, timedelta, timezone
 from email.message import Message
-from email.utils import getaddresses, parseaddr
+from email.utils import parseaddr
 from pathlib import Path
 from typing import Callable
 
@@ -347,7 +347,7 @@ def _act(conn, settings, c, cmd, now, totp_now, get_broker, send_email) -> dict:
 def labels(settings: Settings, orders: list[dict]) -> dict[tuple[str, str], str]:
     """A short reply label per order: the owner's initial (S, V) when the plan has one ticker, the initial plus
     the ticker (STEAM) when it has several; A, B, C... if two owners share an initial."""
-    owners = {p.account: p.owner for p in settings.positions}
+    owners = settings.owners
     accts = sorted({o["account"] for o in orders})
     initial = {a: (re.sub(r"[^A-Za-z]", "", owners.get(a, a)) or "X")[0].upper() for a in accts}
     if len(set(initial.values())) < len(accts):
@@ -362,9 +362,7 @@ def open_steps(conn, plan_row) -> list[tuple[str, str]]:
     out = []
     for acct in broker.accounts_in_plan(plan_row):
         for st in broker.plan_steps(plan_row, acct):
-            if not conn.execute("SELECT 1 FROM orders WHERE plan_id = ? AND account = ? AND ticker = ? AND status IN "
-                                "('sending','working','partial','filled','unknown')",
-                                (plan_row["id"], acct, st["ticker"])).fetchone():
+            if not broker.active_order(conn, plan_row["id"], acct, st["ticker"]):
                 out.append((acct, st["ticker"]))
     return out
 
@@ -404,7 +402,7 @@ def _approve(conn, settings, c, plan, rest, now, brk, send_email) -> dict:
                    f"approval-preview-{pid}")
         return {"plan": pid, "verb": "APPROVE", "orders": 0}
     lab = labels(settings, orders)
-    owners = {p.account: p.owner for p in settings.positions}
+    owners = settings.owners
     for o in orders:
         o["label"] = lab[(o["account"], o["ticker"])]
         o["owner"] = owners.get(o["account"], o["account"])

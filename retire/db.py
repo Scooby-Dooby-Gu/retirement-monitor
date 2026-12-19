@@ -202,10 +202,6 @@ def run_done(conn, kind: str, slot: str) -> bool:
     return row is not None
 
 
-def any_run(conn, kind: str, slot: str) -> bool:
-    return conn.execute("SELECT 1 FROM runs WHERE kind = ? AND slot = ?", (kind, slot)).fetchone() is not None
-
-
 def last_alert(conn, date: str, ticker: str):
     return conn.execute(
         "SELECT * FROM alerts WHERE date = ? AND ticker = ? ORDER BY id DESC LIMIT 1", (date, ticker)
@@ -290,9 +286,9 @@ def save_decision(conn, d: dict) -> bool:
     d = d | {"created_at": now_iso()}
     old = conn.execute("SELECT id, mode, decision FROM decisions WHERE alert_id = ? AND model = ?",
                        (d["alert_id"], d["model"])).fetchone()
-    if old is not None and old["decision"] is not None:
-        if d.get("decision") is None or (old["mode"] == "live" and d.get("mode") != "live"):
-            return False
+    if old is not None and old["decision"] is not None and (
+            d.get("decision") is None or (old["mode"] == "live" and d.get("mode") != "live")):
+        return False
     if old is None:
         conn.execute(f"INSERT INTO decisions({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
                      [d.get(c) for c in cols])
@@ -338,9 +334,7 @@ def get_plan(conn, plan_id: int):
 
 
 def list_plans(conn, status: str | None = None) -> list[sqlite3.Row]:
-    if status:
-        return conn.execute("SELECT * FROM plans WHERE status = ? ORDER BY id", (status,)).fetchall()
-    return conn.execute("SELECT * FROM plans ORDER BY id").fetchall()
+    return conn.execute("SELECT * FROM plans WHERE ? IS NULL OR status = ? ORDER BY id", (status, status)).fetchall()
 
 
 def set_plan_status(conn, plan_id: int, status: str, note: str = "") -> None:
@@ -367,6 +361,5 @@ def save_lesson(conn, decision_id: int, ticker: str, text: str) -> None:
 
 
 def recent_lessons(conn, ticker: str | None = None, limit: int = 8) -> list[sqlite3.Row]:
-    if ticker:
-        return conn.execute("SELECT * FROM lessons WHERE ticker = ? ORDER BY id DESC LIMIT ?", (ticker, limit)).fetchall()
-    return conn.execute("SELECT * FROM lessons ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    return conn.execute("SELECT * FROM lessons WHERE ? IS NULL OR ticker = ? ORDER BY id DESC LIMIT ?",
+                        (ticker, ticker, limit)).fetchall()

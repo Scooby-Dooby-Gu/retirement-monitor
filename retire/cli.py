@@ -262,11 +262,16 @@ def _print_backtest(backtest, rows, horizons, args, rel) -> None:
                   f"{fmt.signed_money(s['value_added_usd']):>12} {s['brier']:6.3f}")
 
 
+def _cutoff_cfg(settings, backtest) -> tuple[dict, int, list[int]]:
+    """(knowledge cutoffs, grey months, horizons from the primary one on) from config `backtest`."""
+    bc = settings.raw.get("backtest") or {}
+    return (bc.get("knowledge_cutoffs") or {}, int(bc.get("grey_months", 1)),
+            [h for h in backtest.horizons_for(settings) if h >= backtest.PRIMARY])
+
+
 def _print_risk_scorecard(settings, backtest, rows) -> None:
     """The main view: each model as a risk manager on its clean (after-cutoff) alerts, next to the baselines."""
-    bc = (settings.raw.get("backtest") or {})
-    cutoffs = bc.get("knowledge_cutoffs") or {}
-    hs = [h for h in backtest.horizons_for(settings) if h >= backtest.PRIMARY]
+    cutoffs, grey, hs = _cutoff_cfg(settings, backtest)
     print("=" * 20 + " RISK SCORECARD (main view): clean alerts only, after each model's training cutoff " + "=" * 20)
     print(f"big drops = alerts followed by a fall of {backtest.BIG_DROP_PCT:.0f}% or more (peak to trough) in the "
           "window; protected = share of those where it sold or trimmed, and the share of that drawdown (in dollars) "
@@ -274,7 +279,7 @@ def _print_risk_scorecard(settings, backtest, rows) -> None:
           "holding's average worst fall, held vs with the call. Worst 10 = the 10 worst alerts' loss, held vs with "
           "the call. Top/sector = average change in the largest-holding and sector weight from its sales.")
     for h in hs:
-        cards = backtest.clean_scorecards(rows, h, cutoffs, int(bc.get("grey_months", 1)))
+        cards = backtest.clean_scorecards(rows, h, cutoffs, grey)
         if not cards:
             continue
         print(f"\n{h} trading days")
@@ -296,12 +301,9 @@ def _print_risk_scorecard(settings, backtest, rows) -> None:
 def _print_cutoff_split(settings, backtest, rows) -> None:
     """Each model before / around / after its training cutoff, at 20 / 60 / 120 trading days, next to the
     baselines on the same alerts: hit rate (model vs always hold vs always sell) and dollars vs doing nothing."""
-    bc = (settings.raw.get("backtest") or {})
-    cutoffs = bc.get("knowledge_cutoffs") or {}
+    cutoffs, grey, hs = _cutoff_cfg(settings, backtest)
     if not cutoffs:
         return
-    grey = int(bc.get("grey_months", 1))
-    hs = [h for h in backtest.horizons_for(settings) if h >= backtest.PRIMARY]
     print("\n" + "=" * 20 + " LOOK-AHEAD CHECK: before / grey / after each model's training cutoff " + "=" * 20)
     print("A model may remember how alerts before its cutoff turned out; only 'after' is a clean test. Per horizon "
           "(trading days): n alerts, hit rate model/hold/sell, dollars vs doing nothing for model | always sell | "
@@ -333,10 +335,7 @@ def _print_cutoff_split(settings, backtest, rows) -> None:
 def cmd_agent_backtest(settings, args) -> None:
     """The Gemini agent on past alerts in a test database, through the Batch API (half price), under a budget."""
     from . import batch
-    from .config import DB_PATH as LIVE_DB
-    if not args.db or Path(args.db).resolve() == Path(LIVE_DB).resolve():
-        raise SystemExit("agent-backtest writes plans and decisions: run it on a test database, "
-                         "e.g. retire --db data/eval_neon.db agent-backtest ...")
+    _test_db_only(args, "agent-backtest")
     closes = _closes_for(settings, args)
     if args.seed_regime:
         print(f"regime months written: {batch.seed_regime(settings, closes)}")
@@ -451,7 +450,7 @@ def _approve_orders(settings, conn, plan_id: int, ask=input) -> None:
     if not accounts:
         print(f"Plan #{plan_id} approved. It has no sell or buy steps with shares; nothing to send.")
         return
-    owners = {p.account: p.owner for p in settings.positions}
+    owners = settings.owners
     print(f"Plan #{plan_id} approved. Broker mode: {c['mode']}. Checking each order (nothing sent yet):")
     ready = []
     for acct in accounts:
@@ -596,13 +595,6 @@ def cmd_trades(settings, args) -> None:
         print("No trades or plans yet. After a trade: retire trades add --plan N --price P")
         return
 
-    def effects(m_for):
-        out = []
-        for h in trades.HORIZONS:
-            m = m_for(h)
-            out.append(f"{h}d {fmt.signed_money(m['effect'])}" if m else f"{h}d –")
-        return out
-
     print("+ means the trade helped against doing nothing; - means doing nothing would have been better.")
     print("\nYOUR TRADES (your fills)")
     if not real:
@@ -615,19 +607,13 @@ def cmd_trades(settings, args) -> None:
               f" = {fmt.money(r['amount'])}{plan}")
         if r["note"]:
             print(f"    Note: {r['note']}")
-        for h in trades.HORIZONS:
-            m = r["marks"].get(h)
+        for label, m in [(f"{h:>2} days", r["marks"].get(h)) for h in trades.HORIZONS] + [("latest", r["latest"])]:
             if m:
-                print(f"    {h:>2} days ({m['date']}): ${m['close']:,.2f} ({fmt.pct(m['stock_pct'])}), "
+                print(f"    {label} ({m['date']}): ${m['close']:,.2f} ({fmt.pct(m['stock_pct'])}), "
                       f"{'kept' if r['action'] == 'sell' else 'now'} worth {fmt.money(m['value'])}, "
                       f"effect {fmt.signed_money(m['effect'])}")
-            else:
-                print(f"    {h:>2} days: not yet")
-        if r["latest"]:
-            m = r["latest"]
-            print(f"    latest ({m['date']}): ${m['close']:,.2f} ({fmt.pct(m['stock_pct'])}), "
-                  f"{'kept' if r['action'] == 'sell' else 'now'} worth {fmt.money(m['value'])}, "
-                  f"effect {fmt.signed_money(m['effect'])}")
+            elif label != "latest":
+                print(f"    {label}: not yet")
     if real:
         print(f"\nYour trades together, at the latest close: {fmt.signed_money(trades.total_effect(real))}")
 
@@ -641,7 +627,9 @@ def cmd_trades(settings, args) -> None:
         latest = (f", now {fmt.signed_money(g['latest']['effect'])} (stock {fmt.pct(g['latest']['stock_pct'])})"
                   if g["latest"] else "")
         print(f"  #{g['plan_id']} {g['date']} {g['agent']} {g['plan_decision'] or ''}: {verb} {g['shares']:g} "
-              f"{g['ticker']} @ ${g['price']:,.2f} [{status}]  " + ", ".join(effects(g['marks'].get)) + latest)
+              f"{g['ticker']} @ ${g['price']:,.2f} [{status}]  " + ", ".join(
+                  f"{h}d {fmt.signed_money(g['marks'][h]['effect'])}" if g["marks"].get(h) else f"{h}d –"
+                  for h in trades.HORIZONS) + latest)
     if paper:
         sc = trades.scorecard(paper)
         print("\n  Scorecard vs doing nothing:")
@@ -1006,10 +994,4 @@ def main(argv: list[str] | None = None) -> None:
         db.DB_PATH = Path(args.db).resolve()
     llmlog.set_run(" ".join(["retire", *(argv if argv is not None else sys.argv[1:])])[len("retire "):],
                    db_name=Path(db.DB_PATH).name)
-    {"status": cmd_status, "check": cmd_check, "recap": cmd_recap, "tick": cmd_tick, "test-email": cmd_test_email,
-     "bench": cmd_bench, "install-schedule": cmd_install_schedule, "prices": cmd_prices, "risk": cmd_risk,
-     "decide": cmd_decide, "backtest": cmd_backtest, "evalset": cmd_evalset, "usage": cmd_usage, "llm-log": cmd_llm_log, "plans": cmd_plans, "trades": cmd_trades,
-     "escalate": cmd_escalate, "weekly": cmd_weekly, "learn": cmd_learn, "regime": cmd_regime, "breadth": cmd_breadth, "orders": cmd_orders, "approvals": cmd_approvals,
-     "lead": cmd_lead, "papers": cmd_papers, "traces": cmd_traces,
-     "agent-backtest": cmd_agent_backtest,
-     "evalset-news": cmd_evalset_news, "evalset-key": cmd_evalset_key}[args.cmd](settings, args)
+    globals()["cmd_" + args.cmd.replace("-", "_")](settings, args)

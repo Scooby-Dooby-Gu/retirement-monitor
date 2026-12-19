@@ -248,4 +248,4 @@ def test_evalset_refuses_live_db_and_keeps_old_output_on_failure(tmp_path, monke
     monkeypatch.setattr(evalset, "_fill", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
     with pytest.raises(RuntimeError):
         evalset.build(_settings(), out)
-    assert out.read_text() == "old eval db" and db.DB_PATH == live
+    assert out.read_text() == "old eval db" and live == db.DB_PATH

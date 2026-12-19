@@ -184,7 +184,7 @@ def report(settings: Settings | None, closes: pd.DataFrame, as_of: str | None = 
            kind: str | None = None) -> list[dict]:
     """Every recorded trade up to `as_of` (default: all), with its frozen marks and its effect at the latest close.
     kind: 'real' or 'paper' for one kind only (default: both)."""
-    owners = {p.account: p.owner for p in settings.positions} if settings else {}
+    owners = settings.owners if settings else {}
     end = pd.Timestamp(as_of) if as_of else None
     out = []
     with db.connect() as conn:

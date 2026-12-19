@@ -64,7 +64,7 @@ def sell_fraction(a: "Answer", ticker: str, box: "Toolbox") -> float:
         return 1.0
     if a.decision == "HOLD":
         return 0.0
-    held = sum(q for t, q in ((p.ticker, p.qty) for p in box.s.positions) if t == ticker)
+    held = sum(p.qty for p in box.s.positions if p.ticker == ticker)
     sold = sum(st.shares or 0 for st in a.plan.steps
                if st.ticker.upper().strip() == ticker and st.action in ("sell", "trim"))
     return round(min(sold / held, 1.0), 4) if held else 0.0
@@ -165,6 +165,8 @@ TOOLS = [
          "required": ["decision", "p_lower", "reasoning", "key_facts", "plan"], "additionalProperties": False}},
 ]
 
+TOOL_NAMES = [t["name"] for t in TOOLS]   # logged instead of the full schemas
+
 # Version of the agent's instructions, logged with every call and plan so backtests can tell them apart.
 # risk-1 (2026-12-19): framed as a risk manager (protect against large, lasting losses), not a P&L trader.
 PROMPT_VERSION = "risk-1"
@@ -232,10 +234,8 @@ class Toolbox:
         if cutoff:
             self.closes = self.closes.loc[:pd.Timestamp(cutoff) - pd.Timedelta(days=1)]
         self.alert_items = alert_items  # backfill: only the news known at the alert
-        holdings = combined_holdings(settings)
-        accounts = sorted({p.account for p in settings.positions})
-        self.alias = {a: chr(ord("A") + i) for i, a in enumerate(accounts)}
-        self.holdings = holdings
+        self.alias = {a: chr(ord("A") + i) for i, a in enumerate(sorted({p.account for p in settings.positions}))}
+        self.holdings = combined_holdings(settings)
         self.prices = prices or {}   # e.g. the alert price, which isn't in the history on a past alert
         self.sized: dict[str, dict] = {}
         self.log: list[dict] = []
@@ -466,11 +466,10 @@ def alert_brief(c: dict, reasons: list[str], prior_line: str | None = None, cont
 
 
 def weekly_brief(review: dict, reasons: list[str]) -> str:
-    lines = ["WEEKLY RISK REVIEW: a portfolio limit was crossed.", "Why it was escalated: " + "; ".join(reasons), "",
-             "This week's numbers (computed in code):", json.dumps(review["facts"], indent=1, default=str), "",
-             "Look into it, then call submit_answer. decision: TRIM if something should be reduced, else HOLD. "
-             "In the plan, say which holdings, how many shares and from which account."]
-    return "\n".join(lines)
+    return "\n".join(["WEEKLY RISK REVIEW: a portfolio limit was crossed.", "Why it was escalated: " + "; ".join(reasons),
+                      "", "This week's numbers (computed in code):", json.dumps(review["facts"], indent=1, default=str),
+                      "", "Look into it, then call submit_answer. decision: TRIM if something should be reduced, else "
+                      "HOLD. In the plan, say which holdings, how many shares and from which account."])
 
 
 # --------------------------------------------------------------------------------------------
@@ -500,7 +499,12 @@ def names(settings: Settings) -> tuple[str, str]:
     return m, m
 
 
-class _AnthropicChat:
+class _Chat:
+    def nudge(self, text: str) -> None:
+        self.messages.append({"role": "user", "content": text})
+
+
+class _AnthropicChat(_Chat):
     """The Messages API: tool_use / tool_result blocks, adaptive thinking, effort, automatic prompt caching."""
 
     provider = "anthropic"
@@ -518,7 +522,7 @@ class _AnthropicChat:
                     thinking={"type": "adaptive"}, output_config={"effort": c["effort"]},
                     cache_control={"type": "ephemeral"})  # the growing conversation is re-read from cache each turn
         with llmlog.call("anthropic", c["model"], "agent", system=system, prompt=self.messages[-1]["content"],
-                         request=body | {"tools": [t["name"] for t in TOOLS]}, ref=ref, alert_id=alert_id,
+                         request=body | {"tools": TOOL_NAMES}, ref=ref, alert_id=alert_id,
                          settings={"effort": c["effort"], "max_tokens": 16000, "thinking": "adaptive", "turn": n,
                                    "tool_calls": tool_calls, "prompt": PROMPT_VERSION}) as lc:
             resp = self.client.messages.create(**body)
@@ -536,11 +540,8 @@ class _AnthropicChat:
                   for i, text, err in results]
         self.messages.append({"role": "user", "content": blocks + ([{"type": "text", "text": note}] if note else [])})
 
-    def nudge(self, text: str) -> None:
-        self.messages.append({"role": "user", "content": text})
 
-
-class _OpenRouterChat:
+class _OpenRouterChat(_Chat):
     """Any tool-calling model on OpenRouter (OpenAI chat format): function tools, tool_calls, role "tool" replies.
     `client` is anything with httpx's post() (a test double in tests)."""
 
@@ -567,7 +568,7 @@ class _OpenRouterChat:
                 "session_id": session, "tools": self.tools, "tool_choice": "auto", "messages": self.messages}
         data, cost = providers.openrouter_chat(
             body, purpose="agent", timeout=c["timeout_seconds"], http=self.http, system=self.messages[0]["content"],
-            prompt=self.messages[-1].get("content"), log_request=body | {"tools": [t["name"] for t in TOOLS]},
+            prompt=self.messages[-1].get("content"), log_request=body | {"tools": TOOL_NAMES},
             ref=ref, alert_id=alert_id, settings={**reasoning, "max_tokens": max_tokens, "turn": n,
                                                   "tool_calls": tool_calls, "prompt": PROMPT_VERSION})
         if data.get("error"):
@@ -599,10 +600,7 @@ class _OpenRouterChat:
         for i, text, err in results:
             self.messages.append({"role": "tool", "tool_call_id": i, "content": ("ERROR: " if err else "") + text})
         if note:
-            self.messages.append({"role": "user", "content": note})
-
-    def nudge(self, text: str) -> None:
-        self.messages.append({"role": "user", "content": text})
+            self.nudge(note)
 
 
 _GEMINI_CACHES: dict[str, tuple[str | None, float]] = {}   # prefix hash -> (cachedContents name or None, expiry)
@@ -643,7 +641,7 @@ class _GeminiChat:
                 "toolConfig": {"functionCallingConfig": {"mode": "AUTO"}}, "ttl": f"{ttl}s"}
         try:
             data = providers.gemini_cache(self.model, body, timeout=self.c["timeout_seconds"], http=self.http,
-                                          log_request=body | {"tools": [t["name"] for t in TOOLS]},
+                                          log_request=body | {"tools": TOOL_NAMES},
                                           settings={"ttl_seconds": ttl})
             name = data["name"]
             log.info("Gemini explicit cache %s for %ss", name, ttl)
@@ -670,7 +668,7 @@ class _GeminiChat:
         data, cost = providers.gemini_generate(
             self.model, body, purpose="agent", timeout=c["timeout_seconds"], http=self.http, attempts=3,
             system=self.system["parts"][0]["text"], prompt=self.contents[-1]["parts"], ref=ref, alert_id=alert_id,
-            log_request={k: v for k, v in body.items() if k != "tools"} | {"tools": [t["name"] for t in TOOLS]},
+            log_request={k: v for k, v in body.items() if k != "tools"} | {"tools": TOOL_NAMES},
             settings={"effort": c["effort"], "max_tokens": max_tokens, "turn": n, "tool_calls": tool_calls,
                       "cache": "explicit" if cache else "implicit", "prompt": PROMPT_VERSION})
         if not data.get("candidates"):
@@ -764,14 +762,6 @@ def investigate(settings: Settings, brief: str, toolbox: Toolbox, *, run_ref: st
     raise RuntimeError(f"no answer after {c['max_turns']} turns")
 
 
-def _alert_row(move, triage_result: dict, alert_id: int | None) -> dict:
-    t = triage_result.get("llm")
-    return {"id": alert_id, "ticker": move.ticker, "date": move.date, "raw_pct": move.raw_pct,
-            "abnormal_pct": move.abnormal_pct, "z": move.z, "created_at": db.now_iso(),
-            "triage": json.dumps({"llm": t, "sources": triage_result.get("sources", []),
-                                  "items": triage_result.get("items", [])})}
-
-
 def review_alert(settings: Settings, alert, closes: pd.DataFrame, reasons: list[str], *, mode: str = "live",
                  client=None) -> dict:
     """Escalated alert -> Opus investigation -> saved plan (+ a decisions row `opus_agent` for the backtest).
@@ -790,12 +780,7 @@ def review_alert(settings: Settings, alert, closes: pd.DataFrame, reasons: list[
     brief = alert_brief(ctx, reasons, news_prior.brief_line(prior),
                         briefing.context_lines(settings, ctx, closes, reasons, live=mode == "live"))
     out = investigate(settings, brief, box, run_ref=run_ref, alert_id=alert["id"], client=client)
-    a: Answer = out["answer"]
-    plan = a.model_dump() | {"reasons": reasons, "accounts": {v: k for k, v in box.alias.items()},
-                             "cost_usd": out["cost_usd"], "turns": out["turns"], "seconds": out["seconds"],
-                             "sizing": box.sized, "agent": names(settings)[0], "agent_model": cfg(settings)["model"],
-                             "prompt_version": PROMPT_VERSION,
-                             "run_ref": out["run_ref"]}   # its turns in the model-call log: ref = run_ref + ":turnN"
+    a, plan = out["answer"], _plan(settings, out, box, reasons)
     with db.connect() as conn:
         plan_id = db.save_plan(conn, "alert", alert["id"], alert["ticker"], a.decision, a.p_lower, plan, out["tool_log"])
         if alert["id"] is not None:
@@ -812,6 +797,15 @@ def review_alert(settings: Settings, alert, closes: pd.DataFrame, reasons: list[
     return out | {"plan_id": plan_id, "plan": plan}
 
 
+def _plan(settings: Settings, out: dict, box: Toolbox, reasons: list[str]) -> dict:
+    """The plan as saved: the answer plus how it was made."""
+    return out["answer"].model_dump() | {
+        "reasons": reasons, "accounts": {v: k for k, v in box.alias.items()}, "cost_usd": out["cost_usd"],
+        "turns": out["turns"], "seconds": out["seconds"], "sizing": box.sized, "agent": names(settings)[0],
+        "agent_model": cfg(settings)["model"], "prompt_version": PROMPT_VERSION,
+        "run_ref": out["run_ref"]}   # its turns in the model-call log: ref = run_ref + ":turnN"
+
+
 def _paper(settings: Settings, plan_id: int) -> None:
     """Score the plan as if followed at the price when proposed (see trades.py). Never fails the plan."""
     try:
@@ -826,12 +820,7 @@ def review_portfolio(settings: Settings, review: dict, closes: pd.DataFrame, rea
     box = Toolbox(settings, closes)
     out = investigate(settings, weekly_brief(review, reasons), box, run_ref=f"agent:weekly-{int(time.time())}",
                       client=client)
-    a: Answer = out["answer"]
-    plan = a.model_dump() | {"reasons": reasons, "accounts": {v: k for k, v in box.alias.items()},
-                             "cost_usd": out["cost_usd"], "turns": out["turns"], "seconds": out["seconds"],
-                             "sizing": box.sized, "agent": names(settings)[0], "agent_model": cfg(settings)["model"],
-                             "prompt_version": PROMPT_VERSION,
-                             "run_ref": out["run_ref"]}   # its turns in the model-call log: ref = run_ref + ":turnN"
+    a, plan = out["answer"], _plan(settings, out, box, reasons)
     with db.connect() as conn:
         plan_id = db.save_plan(conn, "weekly", None, None, a.decision, a.p_lower, plan, out["tool_log"])
     _paper(settings, plan_id)
@@ -842,7 +831,7 @@ def review_portfolio(settings: Settings, review: dict, closes: pd.DataFrame, rea
 def plan_for_email(settings: Settings, plan_row) -> dict:
     """A saved plan, with account letters turned back into owner names, for the email template."""
     p = json.loads(plan_row["plan"])
-    owners = {pos.account: pos.owner for pos in settings.positions}
+    owners = settings.owners
     letter_to_owner = {k: owners.get(v, v) for k, v in (p.get("accounts") or {}).items()}
     for s in p["plan"]["steps"]:
         s["account_name"] = letter_to_owner.get(s.get("account") or "", "both accounts" if not s.get("account") else s["account"])

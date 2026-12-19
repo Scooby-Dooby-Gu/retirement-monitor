@@ -47,11 +47,6 @@ def test_read_paper_without_text_and_unknown_id(tmp_path, monkeypatch):
         papers.read_paper("not_a_paper")
 
 
-def test_agent_gets_the_full_brief_and_the_tool():
-    assert playbook.SIZING in agent.system_prompt({}) and playbook.TRENDS in agent.system_prompt({})
-    assert "read_paper" in [t["name"] for t in agent.TOOLS]
-
-
 def _ctx():
     return {"stats": {}, "market": {}}
 
@@ -67,7 +62,7 @@ def test_decision_prompts_get_the_trend_brief_and_a_new_version(monkeypatch):
 
 
 def test_agent_brief_parts():
-    from retire import agent
+    assert "read_paper" in agent.TOOL_NAMES
     full, sizing, none = (agent.system_prompt({"brief": b}) for b in ("full", "sizing", "none"))
     assert playbook.TRENDS in full and playbook.SIZING in full
     assert playbook.TRENDS not in sizing and playbook.SIZING in sizing

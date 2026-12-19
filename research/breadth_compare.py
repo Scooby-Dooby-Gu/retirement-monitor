@@ -41,7 +41,7 @@ def diagnose(day: pd.Timestamp, close: pd.DataFrame, members: set[str]) -> str:
 
 
 def compare() -> None:
-    from research.breadth_build import load_cache, membership
+    from retire.breadth_build import load_cache, membership
 
     ours = pd.read_csv(BREADTH / "breadth_sp500_ours.csv", parse_dates=["date"]).set_index("date")
     gh = pd.read_csv(BREADTH / "breadth_sp500.csv", parse_dates=["date"]).set_index("date")

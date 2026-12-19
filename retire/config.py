@@ -58,6 +58,11 @@ class Settings:
         return sorted({p.ticker for p in self.positions})
 
     @property
+    def owners(self) -> dict[str, str]:
+        """{account id: owner name}."""
+        return {p.account: p.owner for p in self.positions}
+
+    @property
     def market_benchmarks(self) -> list[str]:
         return self.raw["market_benchmarks"]
 

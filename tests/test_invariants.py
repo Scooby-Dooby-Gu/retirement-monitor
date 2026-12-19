@@ -22,7 +22,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
-from hypothesis import HealthCheck, assume, event, given, note, settings as hsettings, strategies as st
+from hypothesis import HealthCheck, assume, event, given, settings as hsettings, strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, precondition, rule
 
 from retire import approvals, broker, db, notify, portfolio, regime, sizing

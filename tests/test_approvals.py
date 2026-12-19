@@ -1,6 +1,5 @@
 """Email approvals (retire/approvals.py) with fake inbox messages and the FakeBroker."""
 import base64
-import json
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 

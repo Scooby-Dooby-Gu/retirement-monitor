@@ -505,7 +505,7 @@ class FakeGemini:
                       raise_for_status=(lambda: None) if ok else _raise)
         reply = self.replies.pop(0)
         if isinstance(reply, int):   # an HTTP error status, e.g. 503
-            return NS(status_code=reply, json=lambda: {}, text="busy", raise_for_status=_raise)
+            return NS(status_code=reply, json=dict, text="busy", raise_for_status=_raise)
         data = {"candidates": [{"content": {"role": "model", "parts": reply}, "finishReason": "STOP"}],
                 "usageMetadata": {"promptTokenCount": 4000, "cachedContentTokenCount": 3000,
                                   "candidatesTokenCount": 100, "thoughtsTokenCount": 100},
@@ -589,7 +589,7 @@ def test_every_alert_sends_calm_moves_to_the_agent():
 
 
 def test_alert_email_shows_momentum_and_every_alert_goes_to_the_agent(tmpdb, monkeypatch):
-    from retire import decide, detector, jobs, notify, triage
+    from retire import detector, jobs, notify, triage
     s = _settings(every_alert=True)
     s.raw["decisions"] = {"enabled": True, "in_email": True,
                           "models": {"momentum": {"provider": "rule", "model": "drop_below_50d"},
@@ -680,7 +680,7 @@ def test_brief_context_lines(tmpdb, monkeypatch):
 
 
 def test_prompts_frame_a_risk_manager_not_a_trader():
-    from retire import agent, decide, owners
+    from retire import agent, decide
     text = agent.base_prompt()
     assert "risk manager" in text and "not to trade for profit" in text
     assert "do better than simply holding" not in text and "weigh them evenly" not in text

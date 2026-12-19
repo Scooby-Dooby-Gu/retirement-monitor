@@ -406,9 +406,7 @@ class Call:
         self.rec |= {"cost_usd": usd, "cost_source": "computed"}
 
 
-def call(provider: str, model: str, purpose: str | None = None, **kw) -> Call:
-    """`with llmlog.call("openrouter_chat", model, request=body, prompt=user) as c: ... c.openai_chat(data)`"""
-    return Call(provider, model, purpose, **kw)
+call = Call   # `with llmlog.call("openrouter_chat", model, request=body, prompt=user) as c: ... c.openai_chat(data)`
 
 
 # ------------------------------------------------------------------------------------------------ storage
@@ -425,6 +423,27 @@ def connect() -> sqlite3.Connection:
     return conn
 
 
+def _insert(rec: dict) -> int:
+    """Insert one record unless its uid is there already. Returns the rows added (0 or 1)."""
+    cols = ["uid"] + COLUMNS
+    with contextlib.closing(connect()) as conn, conn:
+        before = conn.total_changes
+        conn.execute(f"INSERT OR IGNORE INTO llm_calls({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                     [rec.get(c) for c in cols])
+        return conn.total_changes - before
+
+
+def _read(path: Path, sql: str, args=()) -> list | None:
+    """Rows from another database, read-only; None if it can't be read."""
+    try:
+        with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as src:
+            src.row_factory = sqlite3.Row
+            return src.execute(sql, args).fetchall()
+    except sqlite3.Error as exc:
+        log.info("skipping %s: %s", path, exc)
+        return None
+
+
 def write(rec: dict) -> None:
     """Append to the JSONL file, then insert into SQLite. Never raises."""
     try:
@@ -438,10 +457,8 @@ def write(rec: dict) -> None:
     except Exception:  # noqa: BLE001
         log.exception("could not append the LLM call to the JSONL log")
     try:
-        with _lock, contextlib.closing(connect()) as conn, conn:
-            cols = ["uid"] + COLUMNS
-            conn.execute(f"INSERT OR IGNORE INTO llm_calls({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
-                         [rec.get(c) for c in cols])
+        with _lock:
+            _insert(rec)
     except Exception:  # noqa: BLE001
         log.exception("could not save the LLM call to %s (it is in the JSONL file)", _db_path())
 
@@ -506,16 +523,9 @@ def backfill_decisions(db_paths: list[Path], model_cfgs: dict[str, dict]) -> int
     """
     n = 0
     for path in db_paths:
-        try:
-            src = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-            src.row_factory = sqlite3.Row
-            rows = src.execute("SELECT d.*, a.ticker FROM decisions d LEFT JOIN alerts a ON a.id = d.alert_id"
-                               " WHERE d.raw IS NOT NULL").fetchall()
-            src.close()
-        except sqlite3.Error as exc:
-            log.warning("skipping %s: %s", path, exc)
-            continue
-        for r in rows:
+        rows = _read(path, "SELECT d.*, a.ticker FROM decisions d LEFT JOIN alerts a ON a.id = d.alert_id"
+                           " WHERE d.raw IS NOT NULL")
+        for r in rows or []:
             cfg = model_cfgs.get(r["model"]) or {}
             provider = cfg.get("provider") or next((p for k, p in PROVIDER_FOR_RAW.items()
                                                     if (r["model_id"] or "").startswith(k)), "unknown")
@@ -535,12 +545,7 @@ def backfill_decisions(db_paths: list[Path], model_cfgs: dict[str, dict]) -> int
             if r["error"]:
                 c.rec["error"] = r["error"]
             c.rec["ok"] = int(not c.rec.get("error"))
-            with contextlib.closing(connect()) as conn, conn:
-                before = conn.total_changes
-                cols = ["uid"] + COLUMNS
-                conn.execute(f"INSERT OR IGNORE INTO llm_calls({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
-                             [c.rec.get(k) for k in cols])
-                n += conn.total_changes - before
+            n += _insert(c.rec)
     return n
 
 
@@ -555,16 +560,8 @@ def backfill_api_usage(db_paths: list[Path]) -> int:
                              ).fetchone()[0] or "9999"
     n = 0
     for path in db_paths:
-        try:
-            src = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-            src.row_factory = sqlite3.Row
-            rows = src.execute("SELECT * FROM api_usage WHERE purpose != 'decision' AND created_at < ?",
-                               (first[:10],)).fetchall()
-            src.close()
-        except sqlite3.Error as exc:
-            log.info("no api_usage in %s: %s", path, exc)
-            continue
-        for r in rows:
+        rows = _read(path, "SELECT * FROM api_usage WHERE purpose != 'decision' AND created_at < ?", (first[:10],))
+        for r in rows or []:
             rec = {"uid": "api_usage:" + hashlib.sha1(f"{r['created_at']}|{r['ref']}|{r['model_id']}".encode()).hexdigest(),
                    "created_at": r["created_at"], "command": "backfill from api_usage", "db": path.name,
                    "caller": "api_usage", "purpose": r["purpose"], "alert_id": r["alert_id"], "ref": r["ref"],
@@ -574,10 +571,5 @@ def backfill_api_usage(db_paths: list[Path]) -> int:
                    "output_tokens": r["output_tokens"], "cached_tokens": r["cache_read_tokens"],
                    "cache_write_tokens": r["cache_write_tokens"], "cost_usd": r["cost_usd"],
                    "cost_source": "computed", "latency_s": r["seconds"], "ok": 1}
-            with contextlib.closing(connect()) as conn, conn:
-                before = conn.total_changes
-                cols = ["uid"] + COLUMNS
-                conn.execute(f"INSERT OR IGNORE INTO llm_calls({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
-                             [rec.get(k) for k in cols])
-                n += conn.total_changes - before
+            n += _insert(rec)
     return n

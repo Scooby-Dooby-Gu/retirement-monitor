@@ -88,7 +88,7 @@ def test_agent_brief_carries_the_momentum_call_and_50_day_average(tmpdb):
     brief = fake.sent[0]["messages"][0]["content"]
     ctx = decide.build_context(s, alert, closes)
     want = "SELL" if ctx["raw_pct"] < 0 and ctx["price"] < ctx["ma50"] else "HOLD"
-    assert f"Momentum rule (fixed, no model" in brief and f"): {want}." in brief
+    assert "Momentum rule (fixed, no model" in brief and f"): {want}." in brief
     assert f"50-day average ${ctx['ma50']:.2f}" in brief
 
 

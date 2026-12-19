@@ -36,7 +36,7 @@ SECTOR_NAMES = {"IGV": "software", "XLC": "communication services", "XLB": "mate
 
 
 def cfg(settings) -> dict:
-    return DEFAULTS | ((settings.raw.get("escalation") or {}))
+    return DEFAULTS | (settings.raw.get("escalation") or {})
 
 
 def alert_reasons(settings, move, triage_result: dict, position: dict | None) -> list[str]:

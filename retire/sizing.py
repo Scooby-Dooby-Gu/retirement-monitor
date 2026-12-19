@@ -60,8 +60,7 @@ class Book:
         self.tickers = [t for t in h if t in closes.columns]
         self.qty = {t: h[t]["qty"] for t in self.tickers}
         self.by_account = {t: h[t]["by_account"] for t in self.tickers}
-        hist = closes.sort_index().ffill()[self.tickers].tail(lookback + 1)
-        self.hist = hist
+        self.hist = hist = closes.sort_index().ffill()[self.tickers].tail(lookback + 1)
         self.rets = hist.pct_change().iloc[1:].dropna()
         self.cov = self.rets.cov().values * 252
         last = hist.iloc[-1]
@@ -124,7 +123,7 @@ class Book:
         total = sum(held.values())
         if not total or shares <= 0:
             return {}
-        exact = {a: shares * q / total for a, q in held.items()} if total else {}
+        exact = {a: shares * q / total for a, q in held.items()}
         out = {a: int(math.floor(x)) for a, x in exact.items()}
         rest = shares - sum(out.values())
         for a in sorted(held, key=lambda a: -(exact[a] - out[a])):   # largest remainder first

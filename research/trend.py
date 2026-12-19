@@ -111,11 +111,6 @@ def trend_exposure(px: pd.Series, t: pd.Timestamp, cfg: dict = DEFAULTS) -> tupl
     return (sum(have) / len(have) if have else None), votes
 
 
-def realised_vol(returns: pd.Series, window: int = 126) -> float:
-    r = returns.dropna().iloc[-window:]
-    return float(r.std() * math.sqrt(TD_YEAR)) if len(r) >= window // 2 else float("nan")
-
-
 def panic_state(market: pd.Series, t: pd.Timestamp, lookback_months: int = 24, vol_window: int = 126) -> bool | None:
     """Daniel & Moskowitz bear indicator: market down over the past 24 months, plus volatility above its median.
     None when there is not enough history."""

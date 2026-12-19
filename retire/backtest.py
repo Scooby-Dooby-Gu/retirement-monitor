@@ -31,15 +31,14 @@ BASELINES = ("always HOLD", "always SELL", "sell drops")
 PRIMARY = 20
 
 
-
 def _fraction(x) -> float:
     """Share of the position a stored decision sells (TRIM rows carry it; older rows don't)."""
     if x["decision"] == "SELL":
         return 1.0
     if x["decision"] == "TRIM":
-        f = x["sell_fraction"] if "sell_fraction" in x.keys() else None
-        return float(f) if f is not None else 0.5
+        return float(x["sell_fraction"]) if x.get("sell_fraction") is not None else 0.5
     return 0.0
+
 
 def _execution(bars: pd.DataFrame, alert_date: str, created_at: str, tz) -> tuple[pd.Timestamp, float, str] | None:
     d = pd.Timestamp(alert_date)
@@ -81,10 +80,10 @@ def evaluate(settings: Settings, horizons: list[int] | None = None) -> list[dict
         after = b.loc[b.index > d]
         position = holdings.get(a["ticker"], {}).get("qty", 0) * ex_price
         book = _book(settings, bars, holdings, a["ticker"], ex_date, ex_price)
-        calls = [(x["model"], x["decision"], x["p_sell"], x.get("p_lag_market"), x["mode"]) for x in decisions
-                 if x["alert_id"] == a["id"] and x["decision"]]
+        mine = [x for x in decisions if x["alert_id"] == a["id"] and x["decision"]]
+        calls = [(x["model"], x["decision"], x["p_sell"], x.get("p_lag_market"), x["mode"]) for x in mine]
         # How much of the position each call sells: SELL all, HOLD none, TRIM the share its plan sold.
-        frac = {x["model"]: _fraction(x) for x in decisions if x["alert_id"] == a["id"] and x["decision"]}
+        frac = {x["model"]: _fraction(x) for x in mine}
         calls += [("always HOLD", "HOLD", 0.0, 0.0, "baseline"), ("always SELL", "SELL", 1.0, 1.0, "baseline"),
                   # The simple rule both models matched on the first 7 alerts: sell drops, hold jumps.
                   ("sell drops", "SELL" if a["raw_pct"] < 0 else "HOLD", float(a["raw_pct"] < 0),
@@ -92,11 +91,10 @@ def evaluate(settings: Settings, horizons: list[int] | None = None) -> list[dict
         spy_ex = None
         if spy is not None and ex_date in spy.index:
             spy_ex = float(spy.loc[ex_date, "close" if ex_how == "close" else "open"])
-        d_ts = pd.Timestamp(a["date"])
         repeat = {}
         for model, dec, *_ in calls:
             key = (model, a["ticker"])
-            repeat[model] = dec == "SELL" and key in sold_until and d_ts <= sold_until[key]
+            repeat[model] = dec == "SELL" and key in sold_until and d <= sold_until[key]
             if dec == "SELL" and not repeat[model]:
                 sold_until[key] = after.index[PRIMARY - 1] if len(after) >= PRIMARY else pd.Timestamp.max
         for h in horizons + ["latest"]:
@@ -184,16 +182,16 @@ def _risk(path: pd.Series, ex_price: float, f: float, pos: float, book: dict, se
     dd_with = max_drawdown([(1 - f) * x + f * ex_price for x in prices])
     rv = (settings.raw or {}).get("review") or {}
     cap_h, cap_s = float(rv.get("max_holding_weight_pct", 35)), float(rv.get("max_sector_weight_pct", 45))
+    out = {"position_usd": round(pos, 2), "dd_hold_pct": round(100 * dd_hold, 2), "dd_with_pct": round(100 * dd_with, 2)}
     if ticker not in book["vals"] or not book["total"]:
-        return {"position_usd": round(pos, 2), "dd_hold_pct": round(100 * dd_hold, 2),
-                "dd_with_pct": round(100 * dd_with, 2)}
+        return out
     w0, top0, sec0 = _weights(book, ticker, 0.0)
     w1, top1, sec1 = _weights(book, ticker, f * pos)
     breached = w0 > cap_h or sec0 > cap_s
-    return {"position_usd": round(pos, 2), "dd_hold_pct": round(100 * dd_hold, 2), "dd_with_pct": round(100 * dd_with, 2),
-            "weight_pct": round(w0, 2), "weight_after_pct": round(w1, 2), "top_weight_pct": round(top0, 2),
-            "top_weight_after_pct": round(top1, 2), "sector_pct": round(sec0, 2), "sector_after_pct": round(sec1, 2),
-            "cap_breached": breached, "cap_fixed": breached and w1 <= cap_h and sec1 <= cap_s}
+    return out | {
+        "weight_pct": round(w0, 2), "weight_after_pct": round(w1, 2), "top_weight_pct": round(top0, 2),
+        "top_weight_after_pct": round(top1, 2), "sector_pct": round(sec0, 2), "sector_after_pct": round(sec1, 2),
+        "cap_breached": breached, "cap_fixed": breached and w1 <= cap_h and sec1 <= cap_s}
 
 
 BIG_DROP_PCT = 15.0

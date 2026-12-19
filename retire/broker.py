@@ -27,7 +27,7 @@ import json
 import logging
 import math
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, time, timedelta, timezone
+from datetime import datetime, time, timezone
 from typing import Protocol
 
 from . import db, trades
@@ -47,6 +47,7 @@ DEFAULTS = {"enabled": False, "mode": "fake", "accounts": "all", "sell_limit": "
 PROFILES = ("approved", "autonomous")
 MODES = ("fake", "preview", "live")
 ACTIVE = ("sending", "working", "partial", "filled", "unknown")   # an order in one of these blocks another
+_ACTIVE_SQL = "status IN (" + ",".join(f"'{s}'" for s in ACTIVE) + ")"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS orders (       -- orders sent to the broker (fake or real) for approved plans
     id          INTEGER PRIMARY KEY,
@@ -252,8 +253,8 @@ def _allowed_accounts(c: dict, settings: Settings) -> set[str]:
 def _sent_today(conn, account: str, now: datetime, tz) -> float:
     day = now.astimezone(tz).date()
     total = 0.0
-    for r in conn.execute("SELECT created_at, shares, limit_price FROM orders WHERE account = ? AND status IN "
-                          "('sending','working','partial','filled','unknown')", (account,)):
+    for r in conn.execute(f"SELECT created_at, shares, limit_price FROM orders WHERE account = ? AND {_ACTIVE_SQL}",
+                          (account,)):
         if datetime.fromisoformat(r["created_at"]).astimezone(tz).date() == day:
             total += r["shares"] * (r["limit_price"] or 0)
     return total
@@ -348,6 +349,7 @@ def place_order(conn, settings: Settings, broker: Broker, plan_id: int, account:
         return [refuse()]
     base = list(checks)
     w = c["approved"]
+    otype, duration = str(c["order_type"]).upper(), str(c["duration"]).upper()
     created = datetime.fromisoformat(plan["created_at"])
     created = created if created.tzinfo else created.replace(tzinfo=timezone.utc)
     age_min = (now - created).total_seconds() / 60
@@ -364,8 +366,7 @@ def place_order(conn, settings: Settings, broker: Broker, plan_id: int, account:
                 continue
             if not ok("shares_within_plan", 0 < want <= qty,
                       f"{want} shares asked but the plan has {qty} for {s['ticker']} in {account}"):
-                results.append(refuse(Order(plan_id, account, s["ticker"], s["action"], want,
-                                            str(c["order_type"]).upper(), str(c["duration"]).upper(), None)))
+                results.append(refuse(Order(plan_id, account, s["ticker"], s["action"], want, otype, duration, None)))
                 continue
             qty = want
         try:
@@ -379,13 +380,11 @@ def place_order(conn, settings: Settings, broker: Broker, plan_id: int, account:
         bid, ask, mid = quote.get("bid"), quote.get("ask"), quote.get("mid")
         if not ok("bid_ask_present", bool(bid) and bool(ask) and bid > 0 and ask >= bid,
                   f"no usable bid/ask for {s['ticker']} (bid {bid}, ask {ask}): pre-market, a halt, or no quote"):
-            results.append(refuse(Order(plan_id, account, s["ticker"], side, qty,
-                                        str(c["order_type"]).upper(), str(c["duration"]).upper(), None)))
+            results.append(refuse(Order(plan_id, account, s["ticker"], side, qty, otype, duration, None)))
             continue
         spread_pct = (ask - bid) / mid * 100
         limit = limit_price(side, bid, ask, c["sell_limit"])
-        order = Order(plan_id, account, s["ticker"], side, qty, str(c["order_type"]).upper(),
-                      str(c["duration"]).upper(), limit if str(c["order_type"]).upper() == "LIMIT" else None)
+        order = Order(plan_id, account, s["ticker"], side, qty, otype, duration, limit if otype == "LIMIT" else None)
         if not ok("limit_day_order", order.order_type == "LIMIT" and order.duration == "DAY"
                   and order.limit_price and order.limit_price > 0,
                   f"only LIMIT DAY orders are allowed, got {order.order_type} {order.duration}"):
@@ -395,9 +394,7 @@ def place_order(conn, settings: Settings, broker: Broker, plan_id: int, account:
                   f"{s['shares']} is not a positive whole number of shares"):
             results.append(refuse(order))
             continue
-        dup = conn.execute("SELECT id, status FROM orders WHERE plan_id = ? AND account = ? AND ticker = ? AND "
-                           "status IN ('sending','working','partial','filled','unknown')",
-                           (plan_id, account, order.ticker)).fetchone()
+        dup = active_order(conn, plan_id, account, order.ticker)
         if not ok("no_existing_order", dup is None,
                   f"order #{dup['id']} is already {dup['status']} for this plan step" if dup else ""):
             results.append(refuse(order))
@@ -523,6 +520,12 @@ def sync(conn, broker: Broker, settings: Settings) -> list[tuple[int, str]]:
     ensure_schema(conn)
     rows = conn.execute("SELECT id FROM orders WHERE status IN ('working','partial')").fetchall()
     return [(r["id"], sync_one(conn, broker, r["id"], settings)) for r in rows]
+
+
+def active_order(conn, plan_id: int, account: str, ticker: str):
+    """The order already sent (or being sent) for this plan step, if any: it blocks a second one."""
+    return conn.execute(f"SELECT id, status FROM orders WHERE plan_id = ? AND account = ? AND ticker = ? AND {_ACTIVE_SQL}",
+                        (plan_id, account, ticker)).fetchone()
 
 
 def accounts_in_plan(plan_row) -> list[str]:
