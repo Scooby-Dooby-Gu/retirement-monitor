@@ -4,6 +4,70 @@ Research tooling to tune the Neon agent's system prompt (and the one-shot SELL/H
 metric. It never edits `retire/`: an optimised prompt is written to `data/dspy/runs/<time>/best_prompt.txt`, for a
 person to read and, if it holds up, to adopt as a new prompt version by hand.
 
+## Criteria (agreed 2026-12-19, revisit later)
+
+Simon kept these as they are "for now" on 2026-12-19. Revisit them before the first paid run, and again at the
+review point below. The code is in `metric.py` (weights) and `cases.py` (cutoff and splits).
+
+**What the score is for.** The agent is a risk manager, not a trader (Simon, 2026-12-19). The score rewards
+avoiding large losses and penalises unnecessary selling. It never rewards return or hit rate.
+
+**The score for one alert** (0 to 1, over the next 20 trading days):
+
+| situation | score | why |
+|---|---|---|
+| Big drop: the stock fell **15% or more below the alert price** while held | the share sold (HOLD 0, SELL 1, TRIM f is f) | the loss the agent exists to prevent; 15% is the backtest scorecard's `BIG_DROP_PCT` |
+| Otherwise, start at 1 and subtract any of: | | |
+| False alarm: sold part f, the stock then rose r% | up to **0.5** x f (full at r of 10% or more) | a missed big drop costs **1**, a sale before a rebound at most **0.5**: the **2:1 ratio**, "a deep loss counts more than a missed rebound" |
+| Sale on noise: sold part f, the stock never fell 5% below the alert price | **0.15** x f | the prompt says "selling on noise is not" an acceptable cost |
+| Unprotected dip: the part kept fell 5–15% below the alert price | up to **0.3** x the part kept | a mild cost for a real but non-catastrophic loss |
+| A holding or sector limit was already broken, selling this holding would fix it, and the call left it broken | **0.2** | concentration; a sector over its limit that this one holding can't fix costs nothing |
+
+The drop is measured **below the alert price**, not peak to trough. A sale at the alert price can only avoid losses
+below that price. Measured peak to trough, a stock that rose 30% and gave back 15% counts as a big drop, and under
+that measure "always SELL" scored best on dev (0.78, against 0.56 for always HOLD).
+
+**Which alerts.** Only alerts **from 2026-05-01**: Neon's training cutoff (2026-03-31, config
+`backtest.knowledge_cutoffs`) plus one grey month. Neon remembers earlier prices (research/memory_probe.py). Only
+emailed alerts whose 20 days have passed are used.
+
+**Splits, by date.** Dev is the **52** alerts from 2026-05-01 to 08-06. Within dev, the optimiser trains on the
+first 31 (to 06-29) and validates on the last 21. Test is the **37** alerts from 2026-08-07 to 11-18. The optimiser
+never sees test.
+
+**Guardrails**
+- Test is scored **once**, for a chosen prompt (`--final`). Every use is logged in `data/dspy/test_uses.jsonl`.
+- Candidates that name a holding or a date, or grow more than **1.3x** the original prompt's length, score 0
+  without being run.
+- Only `agent.base_prompt` is tuned. The research brief and its citations are never edited.
+- **Noise floor.** On these set sizes the mean score's standard error is about **0.04 to 0.07**. Adopt a new
+  prompt only if all three hold:
+  - it beats the live prompt on test by more than **0.05**;
+  - the scorecard's big drops sold do not go down;
+  - false alarms do not clearly rise.
+  Anything smaller is noise.
+- Adopting a prompt is done by hand as a new prompt version (`risk-2`). Nothing here writes to `retire/`.
+
+**Baselines on these criteria** (free, `baselines`, 2026-12-19):
+
+| | dev (52) | test (37) |
+|---|---|---|
+| always HOLD | 0.74 | 0.63 |
+| always SELL | 0.69 | 0.82 |
+| sell every drop | 0.71 | 0.77 |
+| momentum rule | 0.74 | 0.76 |
+| perfect hindsight | 0.95 | 0.90 |
+
+Test (August to November) was mostly a falling period, so selling everything scores well there. A tuned prompt
+that just learns to sell more would look good on test without being a better risk manager. Check its action
+rate against the "actions" column.
+
+**When to revisit**
+- Before the first paid `eval` or `optimize`: confirm the 2:1 ratio and the 15% threshold.
+- At about **200 post-cutoff alerts** (89 on 2026-12-19): rebuild the splits, rerun `baselines`, and only then
+  consider optimising the decision prompts in earnest.
+- When the agent's model or prompt version changes: add its cutoff to config, and the alert window moves with it.
+
 ## Set up (once)
 
 DSPy pins its own LiteLLM and friends, so it lives in its own environment next to the app's `.venv`:
