@@ -19,7 +19,7 @@ from typing import Literal
 import pandas as pd
 from pydantic import BaseModel, Field, ValidationError
 
-from . import analytics, briefing, db, decide, escalate, fmt, llmlog, news, news_prior, owners, papers, peers, playbook, providers, signals, sizing, tracing
+from . import analytics, breadth, briefing, db, decide, escalate, fmt, learn, llmlog, news, news_prior, owners, papers, peers, playbook, providers, signals, sizing, tracing
 from .config import Settings, env
 from .momentum import momentum_call
 from .portfolio import combined_holdings
@@ -125,6 +125,12 @@ TOOLS = [
      "input_schema": {"type": "object", "properties": {
          "ticker": {"type": "string", "description": "a holding, a sector ETF, SPY or QQQ"}},
          "required": ["ticker"], "additionalProperties": False}},
+    {"name": "market_regime",
+     "description": "Whole-market (S&P 500) conditions for context and timing; says nothing about any single stock. Returns five parts:\n(1) risk_appetite_composite, level 0-3: a risk-on/risk-off (RORO) composite, i.e. a diffusion index of 3 regime indicators. More indicators risk-on = higher risk appetite; scale exposure with it rather than treating it as all-or-nothing, and move gradually: one indicator flipping is not an event by itself. The indicators: high_low_index (the Zweig-style new-high/new-low ratio, NH/(NH+NL), 20-day average; risk-on at 70% or above), credit_spread_momentum (the trend in the Baa-Treasury credit spread; risk-on when spreads are flat or tightening) and vix_term_structure (VIX3M/VIX ratio, contango vs backwardation, 20-day average vs its 200-day average; risk-on when the curve is in normal contango). 3 = high risk appetite, 2 = mostly intact, 1 = low (lean smaller on new buys and sizing), 0 = broad risk-off.\n(2) breadth_participation_regime: % of S&P 500 stocks above their 50-day moving average (5-day smoothed), with hysteresis: risk-off below 40%, back on above 50%, so it does not flip-flop. Risk-off means most stocks are in downtrends.\n(3) capitulation_signal: oversold/capitulation, when the VIX term structure is in backwardation (VIX above VIX3M) or under 25% of stocks are above their 50-day. Historically a buying opportunity, not a sell signal.\n(4) owners_trend_following_rule: the owners' live allocation rule: absolute (time-series) momentum, SPY's 12-month return vs T-bills, plus a 10-month moving-average trend filter; 100/75/50% equities. This, not the composite, sets their actual exposure.\n(5) market_breadth: raw breadth indicators with percentiles since 1996, for context.\nNever use this as the sole reason to sell a holding. When you cite it, name the indicators you relied on and check data_freshness.\nReliability: (1) and (2) are rebuilt from a public trader's described rules and match his published calls on 79-82% of days. In 2008-2026 SPY backtests they cut the worst drawdown to about -27% to -34% (buy-and-hold: -51%) but returned 1-5 points a year less than buy-and-hold and the owners' trend-following rule. Credit spread momentum was the most useful single input.",
+     "input_schema": {"type": "object", "properties": {
+         "lookback_days": {"type": "integer", "description": "Days of daily history to include; 0 = "
+                           "latest readings only. Use 0 unless you need the path. At most 250."}},
+         "required": ["lookback_days"], "additionalProperties": False}},
     {"name": "read_paper",
      "description": "Read the research behind the sizing methods and trend rules. paper_id 'list' lists the "
                     "library; an id alone returns its citation, key finding and section outline; with a section "
@@ -171,6 +177,9 @@ How to work:
 - Then check what you need: the price history against the sector and the market, the news and SEC filings, \
 peers' news when a peer's results or news may explain the move, and the portfolio's risk. Usually 3 to 6 \
 lookups are enough. Don't repeat a lookup.
+- For market context, market_regime gives a risk-on/risk-off composite (high-low index, credit spread \
+momentum, VIX term structure), breadth participation, a capitulation signal and the owners' trend-following rule \
+for the S&P 500.
 - Before proposing SELL or TRIM, call sizing for that holding.
 - Then call submit_answer once.
 
@@ -343,7 +352,7 @@ class Toolbox:
                               "reasoning": (r["reasoning"] or "")[:300] if r["model"] != "jev" else None})
             lessons = [{"ticker": x["ticker"], "written": x["created_at"][:10], "lesson": x["text"]}
                        for x in db.recent_lessons(conn, None if t == "ALL" else t, 8)
-                       if not self.cutoff or x["created_at"][:10] < self.cutoff]
+                       if not self.cutoff or x["created_at"][:10] < self.cutoff] if learn.lessons_on(self.s) else []
         me = label(self.s)
         mine = ("opus", "opus_agent") if me == "opus_agent" else (me,)
         scored = [c for c in calls if c["model"] in mine and "right_after_20d" in c]
@@ -354,6 +363,9 @@ class Toolbox:
     def trend_signals(self, ticker: str) -> dict:
         t = self._symbol(ticker)
         return {"ticker": t} | signals.trend_signals(self.closes[t])
+
+    def market_regime(self, lookback_days: int = 0) -> dict:
+        return breadth.market_regime_tool(self.s, lookback_days, cutoff=self.cutoff)
 
     def sizing(self, ticker: str) -> dict:
         t = self._holding(ticker)
@@ -406,7 +418,8 @@ class Toolbox:
             fn = {"price_history": self.price_history, "news": self.news, "peer_news": self.peer_news,
                   "sec_filings": self.sec_filings,
                   "portfolio_risk": self.portfolio_risk, "past_calls": self.past_calls,
-                  "sizing": self.sizing, "trend_signals": self.trend_signals, "read_paper": papers.read_paper}[name]
+                  "sizing": self.sizing, "trend_signals": self.trend_signals, "read_paper": papers.read_paper,
+                  "market_regime": self.market_regime}[name]
             out, err = fn(**args), False
         except Exception as exc:  # noqa: BLE001  (bad ticker, source down): tell the model, keep going
             out, err = {"error": f"{type(exc).__name__}: {exc}"}, True

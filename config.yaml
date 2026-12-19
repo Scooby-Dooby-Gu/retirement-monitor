@@ -176,6 +176,7 @@ regime:
 learning:                         # score every call at 5 and 20 trading days; Opus writes short lessons
   enabled: true
   time: "16:45"
+  lessons: false                  # 2026-12-18: untested lessons removed; no new ones written or shown to the agent
 
 # USD per million tokens, from Anthropic's pricing page (checked 2026-12-11). Used by the model-call log (llmlog.py).
 anthropic_pricing:
@@ -186,3 +187,7 @@ anthropic_pricing:
 # Gemini 4 Neon: Google's list price as passed through by OpenRouter (checked 2026-12-16); thinking bills as output.
 llm_pricing:
   gemini-4-neon: { input: 3.00, output: 15.00, cache_read: 0.15 }
+
+breadth:                          # the agent's market_regime tool (retire/breadth.py)
+  enabled: true                   # false = use the cached files in data/breadth/ without re-downloading
+  max_age_hours: 20               # re-download a source when its cached copy is older than this

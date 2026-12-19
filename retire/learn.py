@@ -78,8 +78,16 @@ def _lesson_prompt(r, scores) -> str:
     return "\n".join(lines)
 
 
+def lessons_on(settings: Settings) -> bool:
+    """config learning.lessons: false stops writing lessons and stops showing them to the agent (2026-12-18:
+    the untested lessons were removed; lessons come back only once a gated loop tests them)."""
+    return bool((settings.raw.get("learning") or {}).get("lessons", True))
+
+
 def write_lessons(settings: Settings, client=None, limit: int = 10) -> int:
     """Ask Opus for a lesson on each scored (20-day) Opus call that doesn't have one yet."""
+    if not lessons_on(settings):
+        return 0
     with db.connect() as conn:
         todo = conn.execute(
             "SELECT d.*, a.date, a.ticker, a.raw_pct FROM decisions d JOIN alerts a ON a.id = d.alert_id"
