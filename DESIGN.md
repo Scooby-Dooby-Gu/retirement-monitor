@@ -891,3 +891,40 @@ Rules that act like state machines but keep no status column (the docstring of `
 function that holds it): the decision record (a live answer can't be replaced by a backfill), same-day re-alerts,
 buy-back signals (armed by a momentum SELL, fired once by the first close above the 50-day average, now sent
 on the next run if the crossing day was missed), the monthly regime level, and a Discord channel's first read.
+
+## Market regime tool (`retire/breadth.py`, added 2026-12-19)
+
+The agent's `market_regime` tool gives whole-market S&P 500 context; it says nothing about a single stock and is
+never the sole reason to sell. Parts, in output order:
+
+1. `risk_appetite_composite` (level 0-3): a risk-on/risk-off composite, a diffusion index of three indicators.
+   `high_low_index`: new-high/new-low ratio NH/(NH+NL), 20-day average, risk-on at 70% or above.
+   `credit_spread_momentum`: trend of the Baa-Treasury spread (EMA 10, 5-day new-high/low votes, cumulated,
+   504-day z-score), risk-on at z >= 0. `vix_term_structure`: EMA 20 of VIX3M/VIX vs its EMA 200, risk-on when
+   at or above. Read as a level to scale exposure with, not all-or-nothing.
+2. `breadth_participation_regime`: EMA 5 of % of members above their 50-day average, with hysteresis (risk-off
+   below 40, back on above 50).
+3. `capitulation_signal`: VIX above VIX3M, or under 25% of members above their 50-day; a buy-back cue.
+4. `owners_trend_following_rule`: the live monthly regime (12-month absolute momentum vs T-bills plus a 10-month
+   moving-average filter; 100/75/50% equities). This, not the composite, sets exposure.
+5. `market_breadth`: raw readings with percentiles since 1996.
+
+Plus a one-line `summary` first, optional `history` (`lookback_days`, at most 250) and `data_freshness` last
+(per-source trading days behind, stale after 3; `breadth_source`, `breadth_history`, any `fallback_reason` or
+`cross_check_warning`). FRED BAA10Y, VIXCLS, VXVCLS and the GitHub set are cached in `data/breadth/`; a file
+re-downloads when over `breadth.max_age_hours` (20) old and a failed download keeps the cached copy.
+
+Breadth source (`breadth.primary: own`, `retire/breadth_build.py`): a nightly job (`breadth`, trading days from
+`breadth.build_time` 17:30 Eastern) fetches every missing trading day of Massive grouped daily bars (one call per
+day, 5 a minute; it catches up after the Mac slept), stores them as downloaded in `data/breadth/massive/`, syncs
+Massive's split list (a split after a file's download day rescales that file's earlier prices when loading),
+splices renamed tickers, and rebuilds `breadth_sp500_ours.csv` with the GitHub set's definitions. A row counts
+(`complete`) after 252 sessions of our own history and with at most 10 members lacking a bar. `breadth.combine`
+picks per date: ours where complete, the GitHub set before that and after our last row when ours is behind,
+missing or off. While today's bars are not out, the job returns `partial` and the next tick retries (no email).
+Each run compares the latest 20 overlapping days with the GitHub set (`own_check.json`). Point-in-time
+membership still comes from the GitHub set's membership file; maintaining it ourselves would mean recording
+index adds and drops from S&P's announcements (or Wikipedia's change table) and keeping old tickers through
+renames. Backtests pass a cutoff, which hides rows from that date on and
+skips downloads. Rebuilt rules match a public trader's published calls on 79-82% of days; in 2008-2026 SPY
+backtests they cut the worst drawdown to about -27% to -34% (buy-and-hold -51%) at a cost of 1-5 points a year.

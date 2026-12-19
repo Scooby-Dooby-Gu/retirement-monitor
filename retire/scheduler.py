@@ -115,6 +115,17 @@ def _run_recap(settings: Settings, now: datetime) -> dict:
     return jobs.run_recap(settings, y, m)
 
 
+def _breadth_cfg(settings: Settings) -> dict:
+    from . import breadth
+    return breadth.cfg(settings)
+
+
+def _run_breadth(settings: Settings, now: datetime) -> dict:
+    """Nightly own breadth build (retire/breadth_build.py); catches up any days missed while the Mac slept."""
+    from . import breadth_build
+    return breadth_build.update(settings, today=now.date())
+
+
 def _run_regime(settings: Settings, now: datetime) -> dict:
     from . import regime
     return regime.run(settings)
@@ -126,6 +137,8 @@ JOBS: list[Job] = [
     Job("learn", _daily_after(lambda s: _learning(s).get("enabled", True), lambda s: _learning(s).get("time", "16:45")),
         lambda s, now: jobs.run_learn(s)),
     Job("trend", _daily_after(lambda s: _regime_cfg(s)["enabled"], lambda s: _regime_cfg(s)["time"]), _run_regime),
+    Job("breadth", _daily_after(lambda s: _breadth_cfg(s)["enabled"] and _breadth_cfg(s)["primary"] == "own",
+                                lambda s: _breadth_cfg(s)["build_time"]), lambda s, now: _run_breadth(s, now)),
     Job("weekly", _weekly_due, lambda s, now: jobs.run_weekly(s)),
     Job("recap", _recap_due, _run_recap),
 ]

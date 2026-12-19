@@ -18,6 +18,7 @@ Optional config block `breadth:` (enabled, cache_dir, max_age_hours).
 """
 from __future__ import annotations
 
+import json
 import logging
 import time
 from datetime import date, timedelta
@@ -32,14 +33,16 @@ from .market import nyse_open
 
 log = logging.getLogger(__name__)
 
-DEFAULTS = {"enabled": True, "cache_dir": str(DATA_DIR / "breadth"), "max_age_hours": 20}
+DEFAULTS = {"enabled": True, "cache_dir": str(DATA_DIR / "breadth"), "max_age_hours": 20, "primary": "own",
+            "fallback": "repo", "build_time": "17:30"}
 SOURCES = {
     "breadth_sp500.csv": "https://raw.githubusercontent.com/RThong/market-breadth-data/main/data/sp500.csv",
+    "membership_sp500.csv": "https://raw.githubusercontent.com/RThong/market-breadth-data/main/data/membership/sp500.csv",
     "BAA10Y.csv": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=BAA10Y",
     "VIXCLS.csv": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=VIXCLS",
     "VXVCLS.csv": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=VXVCLS",
 }
-EXPECT = {"breadth_sp500.csv": "pct_above_50dma", "BAA10Y.csv": "BAA10Y", "VIXCLS.csv": "VIXCLS",
+EXPECT = {"breadth_sp500.csv": "pct_above_50dma", "membership_sp500.csv": "ticker", "BAA10Y.csv": "BAA10Y", "VIXCLS.csv": "VIXCLS",
           "VXVCLS.csv": "VXVCLS"}
 STALE_TRADING_DAYS = 3
 
@@ -95,12 +98,54 @@ def _fred(folder: Path, name: str) -> pd.Series:
     return s.dropna()
 
 
+def _csv(path: Path) -> pd.DataFrame | None:
+    if not path.exists():
+        return None
+    return pd.read_csv(path, parse_dates=["date"]).set_index("date").sort_index()
+
+
+def combine(ours: pd.DataFrame | None, repo: pd.DataFrame | None, primary: str = "own") -> tuple[pd.DataFrame | None, dict]:
+    """One breadth series, chosen per date: our own Massive build wherever it has a complete row, the GitHub
+    set before that (history since 1996) and after it when ours is behind or missing. Returns (frame, source)."""
+    usable = None
+    if ours is not None and "complete" in ours:
+        usable = ours[ours["complete"].astype(bool)].drop(columns="complete")
+    if primary != "own" or usable is None or usable.empty:
+        why = ("config breadth.primary is not 'own'" if primary != "own" else
+               "own build not found" if ours is None else "own build has no complete rows yet")
+        return repo, ({"breadth_source": "repo fallback", "fallback_reason": why} if repo is not None else
+                      {"breadth_source": "none", "fallback_reason": why + "; GitHub set missing too"})
+    first, last = usable.index[0], usable.index[-1]
+    parts = [repo.loc[repo.index < first]] if repo is not None else []
+    parts.append(usable)
+    src = {"breadth_source": "own (Massive)", "breadth_history": f"spliced: repo before {first.date()}"}
+    if repo is not None and repo.index[-1] > last:
+        parts.append(repo.loc[repo.index > last])
+        src = {"breadth_source": "repo fallback", "breadth_history": src["breadth_history"],
+               "fallback_reason": f"own build ends {last.date()}, GitHub set has {repo.index[-1].date()}"}
+    frame = pd.concat(parts).sort_index()
+    return frame[~frame.index.duplicated(keep="last")], src
+
+
 def load(settings: Settings | None = None) -> dict:
-    """{"breadth": DataFrame, "baa": Series, "vix": Series, "vxv": Series}; missing files are left out."""
-    folder = Path(cfg(settings)["cache_dir"])
+    """{"breadth": DataFrame, "baa": Series, "vix": Series, "vxv": Series, "breadth_source": dict}; missing files
+    are left out."""
+    c = cfg(settings)
+    folder = Path(c["cache_dir"])
     out = {}
-    if (folder / "breadth_sp500.csv").exists():
-        out["breadth"] = pd.read_csv(folder / "breadth_sp500.csv", parse_dates=["date"]).set_index("date").sort_index()
+    br, src = combine(_csv(folder / "breadth_sp500_ours.csv"), _csv(folder / "breadth_sp500.csv"),
+                      c.get("primary", "own"))
+    if br is not None:
+        out["breadth"] = br
+    check = folder / "own_check.json"
+    if src.get("breadth_source") == "own (Massive)" and check.exists():
+        try:
+            warn = json.loads(check.read_text()).get("warning")
+        except ValueError:
+            warn = None
+        if warn:
+            src["cross_check_warning"] = warn
+    out["breadth_source"] = src
     for key, name in (("baa", "BAA10Y"), ("vix", "VIXCLS"), ("vxv", "VXVCLS")):
         if (folder / f"{name}.csv").exists():
             out[key] = _fred(folder, name)
@@ -121,7 +166,8 @@ def cut(data: dict, cutoff: str | None) -> dict:
     if not cutoff:
         return data
     end = pd.Timestamp(cutoff)
-    return {k: v.loc[v.index < end] for k, v in data.items()}
+    return {k: (v.loc[v.index < end] if hasattr(v, "index") and not isinstance(v, dict) else v)
+            for k, v in data.items()}
 
 
 # --------------------------------------------------------------------------------------------
@@ -229,6 +275,8 @@ def _freshness(data: dict, today: date, refreshed: dict | None) -> dict:
            "trading_days_behind_by_source": lags}
     if missing:
         out["sources_missing"] = missing
+    if data.get("breadth_source"):
+        out |= data["breadth_source"]
     if refreshed and "failed" in refreshed.values():
         out["downloads_failed_using_cached_copy"] = [k for k, v in refreshed.items() if v == "failed"]
     return out
@@ -346,7 +394,8 @@ def _grouped(out: dict, votes: dict, n_on: int) -> dict:
     cap = {"is_capitulation": wo["is_washout"], **{k: v for k, v in wo.items() if k not in ("is_washout", "what_it_is")}}
     own = out.get("owners_monthly_regime")
     fresh = {k: out[k] for k in ("data_as_of", "data_stale", "trading_days_behind_by_source", "sources_missing",
-                                 "downloads_failed_using_cached_copy") if k in out}
+                                 "downloads_failed_using_cached_copy", "breadth_source", "breadth_history",
+                                 "fallback_reason", "cross_check_warning") if k in out}
     pstate = (pt.get("state") or "unknown").replace("_", "-")
     summary = (f"Risk-on/risk-off composite: {n_on} of 3 indicators risk-on ({on_txt}). "
                f"Breadth participation regime: {pstate}. "

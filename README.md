@@ -31,6 +31,7 @@ emails still go out with the numbers and raw headlines.
 | `.env` | email + optional API keys (copy from `.env.example`) |
 | `data/retire.db` | price cache, alert log, run log |
 | `data/monitor.log` | logs |
+| `data/breadth/` | our own S&P 500 breadth (nightly from Massive bars in `massive/`), the GitHub breadth set and FRED series for `market_regime` (git-ignored) |
 | `out/` | emails written in dry-run mode |
 
 ## Setup
@@ -83,6 +84,8 @@ alerts, no news) and count a repeat SELL of a stock already sold as no trade.
 - `decisions.enabled: true` in `config.yaml` asks the models automatically after each live alert
   (logged only; the email is unchanged).
 - `retire regime --dry-run` shows the monthly market regime (hold 100/75/50%) and 50-day buy-back emails.
+- `retire breadth build` fetches missing Massive days and rebuilds our S&P 500 breadth (the nightly job does this);
+  `retire breadth compare` prints the full comparison with the GitHub set.
 - Test the agent itself on past alerts: `retire evalset-news` adds the news known at each case's time to a test
   db, `retire evalset-key` writes its answer key (dev/test split), and `retire --db data/evalset.db
   agent-backtest --alert ...` runs the agent through Gemini's Batch API with a dollar cap (`--budget`).
@@ -97,7 +100,7 @@ alerts, no news) and count a repeat SELL of a stock already sold as no trade.
 
 ## Process flow
 
-Who does each step: gray = code only, green = Gemma (local), purple = a paid model (the agent runs on any tool-calling model, Gemini 4 Neon by default; lessons use Claude Opus), yellow = trigger.
+Who does each step: gray = code only, green = Gemma (local), purple = a paid model (the agent runs on any tool-calling model, Gemini 4 Neon by default), yellow = trigger.
 `launchd` runs `retire tick` every 15 minutes; times are Eastern.
 
 ```mermaid
@@ -105,7 +108,7 @@ flowchart LR
     classDef trig fill:#fff3b0,stroke:#b59b00,color:#222
     classDef code fill:#e6e6e6,stroke:#777,color:#222
     classDef gemma fill:#d4f0d4,stroke:#3a8a3a,color:#222
-    classDef opus fill:#e4d7f5,stroke:#6b44a8,color:#222
+    classDef paid fill:#e4d7f5,stroke:#6b44a8,color:#222
 
     T1([Swing check<br/>weekdays every 15 min<br/>09:45-15:45 and 16:15]):::trig --> D[Detector<br/>z >= 2.5 vs sector ETF<br/>and move >= 4%,<br/>or any move >= 8%]:::code
     D --> G[Gemma triage<br/>news summary, event tags,<br/>does news explain the move?]:::gemma
@@ -114,13 +117,16 @@ flowchart LR
     G --> EA
     G --> X{Agent review?<br/>every emailed alert<br/>every_alert: true}:::code
     M -. momentum call<br/>in the brief .-> A
-    X -- yes --> A[Agent, any model<br/>default Gemini 4 Neon<br/>up to 10 tool turns,<br/>sizing brief in prompt]:::opus
+    X -- yes --> A[Agent, any model<br/>default Gemini 4 Neon<br/>up to 10 tool turns,<br/>sizing brief in prompt]:::paid
     A --> S[Sizing applied in code<br/>shares from the chosen method]:::code
     S --> EP[/Email: agent's plan<br/>you approve or reject;<br/>nothing is traded/]:::code
     S --> PT[(Paper trade at the<br/>price when proposed)]:::code
+    T6([Breadth build<br/>trading days 17:30]):::trig --> BD[(Own S&P 500 breadth<br/>from Massive, GitHub set<br/>as backup; FRED Baa spread,<br/>VIX, VIX3M)]:::code
+    BD --> MR[market_regime tool<br/>RORO composite, breadth<br/>participation, capitulation]:::code
+    MR -. tool call .-> A
 
     T2([Trend<br/>trading days 16:30]):::trig --> R[Market regime and buy-back]:::code --> ER[/Email: regime or buy-back/]:::code
-    T3([Learning<br/>weekdays 16:45]):::trig --> L[Score calls at 5 and 20 days,<br/>plans and trades at 5/20/60;<br/>Opus writes lessons]:::opus --> PC[(Lessons for past_calls)]:::code
+    T3([Learning<br/>weekdays 16:45]):::trig --> L[Score calls at 5 and 20 days,<br/>plans and trades at 5/20/60]:::code --> PC[(Outcomes for past_calls;<br/>lessons off)]:::code
     T4([Weekly review<br/>Fridays 17:00]):::trig --> W[Risk numbers + Gemma note;<br/>limits can escalate]:::gemma --> EW[/Email: weekly review/]:::code
     W -. limit crossed .-> X
     T5([Monthly recap<br/>the 1st, 08:00]):::trig --> RC[Facts from code,<br/>narrative by Gemma]:::gemma --> EM[/Email: monthly recap/]:::code
@@ -135,11 +141,24 @@ Tools the agent can call (it chooses which, up to 10 turns):
 | `peer_news` | the closest peers' moves today, any earnings just reported (EPS and revenue vs estimates) and their headlines; peers from `config.yaml` `peers`, then Finnhub |
 | `sec_filings` | SEC 8-K/6-K filings, with what each item means |
 | `portfolio_risk` | weights, volatility, beta, VaR, share of risk, drawdown, sector weights |
-| `past_calls` | earlier calls by the agent and the one-shot models, their 5/20-day outcomes, and lessons |
+| `past_calls` | earlier calls by the agent and the one-shot models, and their 5/20-day outcomes (written lessons are off: `learning.lessons: false`) |
 | `sizing` | shares to sell per method: cap_to_limit, sector_cap, risk_budget, inverse_volatility (also `_fast`, `_downside`), var_limit, vol_spike, tolerance_band, scale_out_25/33/50, exit |
 | `trend_signals` | trend strength (Lemperiere et al. 2014) and a turning-point flag (Wood et al. 2021): readings, not rules |
+| `market_regime` | whole-market S&P 500 context: a risk-on/risk-off composite (high-low index, credit spread momentum, VIX term structure), breadth participation, a capitulation signal and the owners' trend-following rule; with `lookback_days`, the daily history |
 | `read_paper` | the research library behind the brief ([PAPERS.md](PAPERS.md)): citation, key finding and full-text sections (`retire papers`) |
 | `submit_answer` | the final SELL / TRIM / HOLD and plan, naming one sizing method per sell step |
+
+Data behind `market_regime`: S&P 500 breadth (% above the 50/200-day average, new 52-week highs and lows,
+advancers and decliners) is built by us each trading day at 17:30 from Massive's daily bars
+(`retire/breadth_build.py`, `retire breadth build`), using the same definitions as
+[RThong/market-breadth-data](https://github.com/RThong/market-breadth-data) (CC BY 4.0). That GitHub set is the
+backup and the history: dates before our build is warmed up (about a year of bars) and any day our build is
+behind come from it, and its point-in-time membership file says which stocks were in the index on each day. Each
+night our latest 20 days are compared with it; a gap of more than 1 point in % above the 50-day, or a different
+indicator state, shows as a warning in the tool's `data_freshness` (which also names the `breadth_source`). The
+Baa spread (BAA10Y), VIX (VIXCLS) and 3-month VIX (VXVCLS) come from [FRED](https://fred.stlouisfed.org/)
+(Federal Reserve Bank of St. Louis). Files live in `data/breadth/` (git-ignored); `breadth:` in `config.yaml` sets
+the source (`primary: own`), the build time and when downloads refresh.
 
 ## Three tiers: code, Gemma, an agent
 
@@ -176,7 +195,7 @@ learning job. The monthly recap shows your trades and every plan on paper, with 
 .venv/bin/python -m retire trades note 1 "text"     # change a trade's note
 .venv/bin/python -m retire escalate --alert 4 --dry-run   # have the agent investigate a logged alert now
 .venv/bin/python -m retire weekly --dry-run         # the weekly risk review (Fridays 17:00 ET automatically)
-.venv/bin/python -m retire learn --show             # how past calls did at 5 and 20 days, and Opus's lessons
+.venv/bin/python -m retire learn --show             # how past calls did at 5 and 20 days
 .venv/bin/python -m retire usage                    # paid model tokens and cost: all time, by purpose, by month
 .venv/bin/python -m retire usage --month 2026-12
 .venv/bin/python -m retire llm-log                  # every model call (all providers): spend by model and purpose, last 30 days

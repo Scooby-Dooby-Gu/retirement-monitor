@@ -191,3 +191,6 @@ llm_pricing:
 breadth:                          # the agent's market_regime tool (retire/breadth.py)
   enabled: true                   # false = use the cached files in data/breadth/ without re-downloading
   max_age_hours: 20               # re-download a source when its cached copy is older than this
+  primary: own                    # own = our nightly Massive build (retire/breadth_build.py); repo = GitHub set only
+  fallback: repo                  # dates our build lacks (before its warm-up, or when it is behind) use the GitHub set
+  build_time: "17:30"             # nightly build, trading days, Eastern; catches up missed days on the next run

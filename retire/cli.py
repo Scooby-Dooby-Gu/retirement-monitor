@@ -509,6 +509,18 @@ def cmd_regime(settings, args) -> None:
     print(json.dumps(regime.run(settings, dry_run=args.dry_run, force_month=args.force), indent=2, default=str))
 
 
+def cmd_breadth(settings, args) -> None:
+    """Own S&P 500 breadth from Massive (retire/breadth_build.py): build = fetch missing days, rebuild,
+    cross-check with the GitHub set; compare = the full comparison, printed."""
+    from . import breadth_build
+
+    if args.action == "build":
+        print(json.dumps(breadth_build.update(settings, history_days=args.days), indent=2, default=str))
+    else:
+        import importlib
+        importlib.import_module("research.breadth_compare").compare()
+
+
 def cmd_papers(settings, args) -> None:
     """The research library the agent reads with read_paper (retire/papers.yaml, texts in data/papers/)."""
     from . import papers
@@ -751,6 +763,10 @@ def main(argv: list[str] | None = None) -> None:
     rg = sub.add_parser("regime", help="market regime (monthly) and 50-day buy-back signals; emails")
     rg.add_argument("--dry-run", action="store_true", help="write the emails to out/ instead of sending")
     rg.add_argument("--force", action="store_true", help="send the monthly regime email even if already sent")
+    bb = sub.add_parser("breadth", help="own S&P 500 breadth from Massive: build (nightly job) or compare "
+                                        "with the GitHub set")
+    bb.add_argument("action", choices=["build", "compare"], nargs="?", default="build")
+    bb.add_argument("--days", type=int, default=729, help="build: calendar days back to fill (free plan: ~2 years)")
     pp = sub.add_parser("papers", help="the research library Opus can read (list, fetch, read)")
     pp.add_argument("action", choices=["list", "fetch", "read"], nargs="?", default="list",
                     help="list = papers and which have full text; fetch = download free copies and extract text "
@@ -794,7 +810,7 @@ def main(argv: list[str] | None = None) -> None:
     {"status": cmd_status, "check": cmd_check, "recap": cmd_recap, "tick": cmd_tick, "test-email": cmd_test_email,
      "bench": cmd_bench, "install-schedule": cmd_install_schedule, "prices": cmd_prices, "risk": cmd_risk,
      "decide": cmd_decide, "backtest": cmd_backtest, "evalset": cmd_evalset, "usage": cmd_usage, "llm-log": cmd_llm_log, "plans": cmd_plans, "trades": cmd_trades,
-     "escalate": cmd_escalate, "weekly": cmd_weekly, "learn": cmd_learn, "regime": cmd_regime,
+     "escalate": cmd_escalate, "weekly": cmd_weekly, "learn": cmd_learn, "regime": cmd_regime, "breadth": cmd_breadth,
      "lead": cmd_lead, "papers": cmd_papers, "traces": cmd_traces,
      "agent-backtest": cmd_agent_backtest,
      "evalset-news": cmd_evalset_news, "evalset-key": cmd_evalset_key}[args.cmd](settings, args)

@@ -96,10 +96,10 @@ def test_refresh_uses_fresh_cache_and_keeps_it_on_failure(tmp_path):
     for f in tmp_path.iterdir():
         os.utime(f, (old, old))
     res = breadth.refresh(s, fetch=boom)
-    assert set(res.values()) == {"failed"} and len(calls) == 4
+    assert set(res.values()) == {"failed"} and len(calls) == 5
     assert (tmp_path / "VIXCLS.csv").read_text().startswith("date,VIXCLS")   # cache kept
 
-    good = lambda url: ("observation_date,BAA10Y,VIXCLS,VXVCLS,pct_above_50dma\n" + "2024-01-02,1,1,1,1\n" * 20).encode()  # noqa: E731
+    good = lambda url: ("observation_date,BAA10Y,VIXCLS,VXVCLS,pct_above_50dma,ticker\n" + "2024-01-02,1,1,1,1,A\n" * 20).encode()  # noqa: E731
     assert set(breadth.refresh(s, fetch=good).values()) == {"downloaded"}
 
 
