@@ -15,3 +15,4 @@ launchd/
 
 # the lead-trader watcher's config, posts and book stay on this Mac (data/lead/, .env)
 *.jsonl
+.venv-dspy/

@@ -1,0 +1,2 @@
+# research/dspy_neon only, installed into .venv-dspy (see README.md here), never the app's .venv
+dspy[litellm]==3.5.1
