@@ -464,7 +464,7 @@ def test_agent_runs_on_an_openrouter_model(tmpdb):
     out = agent.review_alert(s, _alert(tmpdb), _closes(), ["big move"], mode="backfill", client=fake)
     first = fake.sent[0]
     assert first["model"] == "openai/gpt-6.3-astra" and first["reasoning"] == {"effort": "high"}
-    assert first["messages"][0]["role"] == "system" and "active portfolio manager" in first["messages"][0]["content"]
+    assert first["messages"][0]["role"] == "system" and "You are the risk manager" in first["messages"][0]["content"]
     assert {t["function"]["name"] for t in first["tools"]} == {t["name"] for t in agent.TOOLS}
     assert first["session_id"].startswith("agent:") and ":turn" not in first["session_id"]
     assert {b["session_id"] for b in fake.sent} == {first["session_id"]}   # same session every turn, for caching
@@ -538,7 +538,7 @@ def test_agent_runs_on_gemini_directly(tmpdb, monkeypatch):
     assert url.endswith("/models/gemini-4-neon:generateContent")
     assert first["generationConfig"] == {"maxOutputTokens": 4000,
                                          "thinkingConfig": {"thinkingLevel": "low", "includeThoughts": True}}
-    assert "active portfolio manager" in first["systemInstruction"]["parts"][0]["text"]
+    assert "You are the risk manager" in first["systemInstruction"]["parts"][0]["text"]
     assert {d["name"] for d in first["tools"][0]["functionDeclarations"]} == {t["name"] for t in agent.TOOLS}
     bodies = [b for _, b in fake.sent]
     assert all(b["systemInstruction"] == first["systemInstruction"] and b["tools"] == first["tools"] for b in bodies)
@@ -677,3 +677,14 @@ def test_brief_context_lines(tmpdb, monkeypatch):
     monkeypatch.setattr(briefing, "_earnings", lambda *a: calls.append(a))
     text = briefing.context_lines(s, ctx, closes, [], live=False)
     assert "regime" not in text and calls == []
+
+
+def test_prompts_frame_a_risk_manager_not_a_trader():
+    from retire import agent, decide, owners
+    text = agent.base_prompt()
+    assert "risk manager" in text and "not to trade for profit" in text
+    assert "do better than simply holding" not in text and "weigh them evenly" not in text
+    assert "deep or lasting loss costs more than" in text and agent.PROMPT_VERSION == "risk-1"
+    one = decide.system_prompt()
+    assert "not to trade for profit" in one and "costs return" not in one and "evenly" not in one
+    assert decide.PROMPT_VERSION == "v2"

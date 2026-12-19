@@ -230,11 +230,15 @@ def cmd_backtest(settings, args) -> None:
     if not rows:
         print("Nothing to score yet: run `retire prices` and `retire decide` first.")
         return
-    horizons = backtest.HORIZONS + ([] if args.db else ["latest"])
+    horizons = backtest.horizons_for(settings) + ([] if args.db else ["latest"])
+    _print_risk_scorecard(settings, backtest, rows)
+    print("\n" + "=" * 20 + " SECONDARY: hit rate and dollars vs holding (the agent is a risk manager, not a "
+          "P&L trader) " + "=" * 20)
     for rel in (False, True):
         print("\n" + ("=" * 20) + (" VERSUS THE S&P 500 (did the stock lag SPY?) " if rel else
                                      " ANY LOSS (was the stock lower?) ") + "=" * 20)
         _print_backtest(backtest, rows, horizons, args, rel)
+    _print_cutoff_split(settings, backtest, rows)
     path = backtest.write_csv(rows, DATA_DIR / (f"{Path(args.db).stem}_backtest.csv" if args.db else "backtest.csv"))
     print(f"\nValue added = dollars saved (or lost) versus holding, at both accounts' share counts; versus the "
           f"S&P 500 it assumes the sale went into SPY. Per-alert detail: {path}")
@@ -256,6 +260,74 @@ def _print_backtest(backtest, rows, horizons, args, rel) -> None:
             rank += 0 if base else 1
             print(f"  {'' if base else rank:<4} {s['model']:12} {s['sells']:5} {s['hit_rate_pct']:7.0f}% "
                   f"{fmt.signed_money(s['value_added_usd']):>12} {s['brier']:6.3f}")
+
+
+def _print_risk_scorecard(settings, backtest, rows) -> None:
+    """The main view: each model as a risk manager on its clean (after-cutoff) alerts, next to the baselines."""
+    bc = (settings.raw.get("backtest") or {})
+    cutoffs = bc.get("knowledge_cutoffs") or {}
+    hs = [h for h in backtest.horizons_for(settings) if h >= backtest.PRIMARY]
+    print("=" * 20 + " RISK SCORECARD (main view): clean alerts only, after each model's training cutoff " + "=" * 20)
+    print(f"big drops = alerts followed by a fall of {backtest.BIG_DROP_PCT:.0f}% or more (peak to trough) in the "
+          "window; protected = share of those where it sold or trimmed, and the share of that drawdown (in dollars) "
+          "avoided. False alarms = sales of stocks that ended higher, with the upside given up. Max DD = the "
+          "holding's average worst fall, held vs with the call. Worst 10 = the 10 worst alerts' loss, held vs with "
+          "the call. Top/sector = average change in the largest-holding and sector weight from its sales.")
+    for h in hs:
+        cards = backtest.clean_scorecards(rows, h, cutoffs, int(bc.get("grey_months", 1)))
+        if not cards:
+            continue
+        print(f"\n{h} trading days")
+        for m, cs in cards:
+            print(f"  {m} (n={cs[0]['n']} clean alerts)")
+            for c in cs:
+                pct = lambda x: "-" if x is None else f"{x:.0f}%"
+                pp = lambda x: "-" if x is None else f"{x:+.1f}pp"
+                print(f"    {c['model']:18} acts {c['actions_per_alert']:4.0%} | big drops {c['big_drops']:2}: "
+                      f"acted on {c['big_drops_acted']:2}, avoided {pct(c['big_drop_avoided_pct']):>4} "
+                      f"({fmt.signed_money(c['big_drop_avoided_usd'])}) | false alarms {c['false_alarms']:2}: "
+                      f"gave up {pct(c['false_alarm_upside_pct']):>4} ({fmt.signed_money(-c['false_alarm_usd'])}) | "
+                      f"max DD {c['dd_hold_pct']:.1f}% -> {c['dd_with_pct']:.1f}% | worst 10 "
+                      f"{fmt.signed_money(c['tail_hold_usd'])} -> {fmt.signed_money(c['tail_with_usd'])} | top "
+                      f"{pp(c['top_weight_change_pp'])}, sector {pp(c['sector_change_pp'])}, caps fixed "
+                      f"{c['caps_fixed']}/{c['caps_breached']}")
+
+
+def _print_cutoff_split(settings, backtest, rows) -> None:
+    """Each model before / around / after its training cutoff, at 20 / 60 / 120 trading days, next to the
+    baselines on the same alerts: hit rate (model vs always hold vs always sell) and dollars vs doing nothing."""
+    bc = (settings.raw.get("backtest") or {})
+    cutoffs = bc.get("knowledge_cutoffs") or {}
+    if not cutoffs:
+        return
+    grey = int(bc.get("grey_months", 1))
+    hs = [h for h in backtest.horizons_for(settings) if h >= backtest.PRIMARY]
+    print("\n" + "=" * 20 + " LOOK-AHEAD CHECK: before / grey / after each model's training cutoff " + "=" * 20)
+    print("A model may remember how alerts before its cutoff turned out; only 'after' is a clean test. Per horizon "
+          "(trading days): n alerts, hit rate model/hold/sell, dollars vs doing nothing for model | always sell | "
+          "sell drops | momentum.")
+    for rel in (False, True):
+        tables = {h: {(x["model"], x["period"]): x for x in
+                      backtest.cutoff_split(rows, h, cutoffs, relative=rel, grey_months=grey)} for h in hs}
+        keys = list(dict.fromkeys(k for t in tables.values() for k in t))
+        if not keys:
+            continue
+        print(f"\n{'versus the S&P 500' if rel else 'any loss'}")
+        for model, per in keys:
+            cells = []
+            for h in hs:
+                x = tables[h].get((model, per))
+                if not x or not x["n"]:
+                    cells.append(f"{h}d: -")
+                    continue
+                b = x["baselines"]
+                hit = lambda k: f"{b[k]['hit_rate_pct']:.0f}" if k in b else "-"
+                usd = " | ".join(fmt.signed_money(b[k]["value_added_usd"]) if k in b else "-"
+                                 for k in ("always SELL", "sell drops", "momentum"))
+                cells.append(f"{h}d n={x['n']} {x['hit_rate_pct']:.0f}/{hit('always HOLD')}/{hit('always SELL')}% "
+                             f"{fmt.signed_money(x['value_added_usd'])} ({usd})")
+            if any(" n=" in c for c in cells):
+                print(f"  {model:18} {per:6} " + "   ".join(cells))
 
 
 def cmd_agent_backtest(settings, args) -> None:

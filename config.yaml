@@ -235,3 +235,15 @@ approvals:
   # (any fail is rejected); one without the header (Gmail's own-account mail, you replying to yourself) is
   # accepted on sender plus both codes. "always" requires the header; "off" skips the check.
   require_auth: if_present
+
+# Backtests vs the models' training data. A model may remember how a past alert turned out if the alert is before its
+# knowledge cutoff, so `retire backtest` also splits each model's results at its cutoff: before / grey (the next
+# month) / after (clean). Keys are model-name prefixes from the models list above.
+backtest:
+  horizons: [1, 5, 20, 60, 120]   # trading days after the alert; 20 is the main ranking, 60/120 = ~3/6 months
+  grey_months: 1
+  knowledge_cutoffs:
+    neon: 2026-03-31          # Gemini 4 Neon model card: March 2026
+    gemini: 2026-03-31
+    astra: 2026-05-18
+    opus: 2026-06-30          # Opus 5.5: June 2026

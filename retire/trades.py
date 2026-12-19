@@ -27,7 +27,7 @@ import pandas as pd
 from . import db
 from .config import Settings
 
-HORIZONS = (5, 20, 60)
+HORIZONS = (5, 20, 60, 120)
 KINDS = ("real", "paper")
 
 

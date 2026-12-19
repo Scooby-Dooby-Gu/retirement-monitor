@@ -43,6 +43,9 @@ DEFAULT_MODELS = {
     "jev": {"provider": "openrouter_decisions", "model": "typesafe/jev-1.14"},
 }
 HORIZON_DAYS = 20
+# v1: original. v2 (2026-12-19): framed as a risk manager (large, lasting losses count for more than a missed
+# rebound), not a P&L trader. Logged as "prompt" with every call and in each decision's saved prompt.
+PROMPT_VERSION = "v2"
 
 
 class Decision(BaseModel):
@@ -64,7 +67,8 @@ SCHEMA = {
 }
 
 def system_prompt(p: dict | None = None) -> str:
-    return f"""You are a risk manager for {owners.portfolio(p)}. {owners.facts(p)} {owners.tradeoff(p)}
+    return f"""You are a risk manager for {owners.portfolio(p)}. Your job is to protect the portfolio from large, \
+lasting losses, not to trade for profit or to beat simply holding. {owners.facts(p)} {owners.tradeoff(p)}
 
 One of their holdings just made an unusually large move that is not explained by its sector. \
 Decide whether to reduce risk by SELLING the entire position at the current price, or to HOLD it. \
@@ -153,7 +157,7 @@ def build_request(c: dict, brief: bool = False) -> dict:
     """The request for one alert. brief=True adds the research brief (playbook.for_decisions) to the system
     prompt (and to Jev's state) and tags the version v1+<brief>, so the scoreboard keeps them apart."""
     system, user = system_prompt(), render_prompt(c)
-    req = {"ctx": c, "version": "v1", "system": system, "user": user, "schema": SCHEMA, "parse": Decision,
+    req = {"ctx": c, "version": PROMPT_VERSION, "system": system, "user": user, "schema": SCHEMA, "parse": Decision,
            "jev_state": system + "\n\n" + user,
            "jev_instructions": f"Should {owners.the_owners()} sell the whole position now, or hold it, judged over the "
                                f"next {HORIZON_DAYS} trading days? Buying more is not allowed.",
@@ -164,7 +168,7 @@ def build_request(c: dict, brief: bool = False) -> dict:
         text = playbook.for_decisions()
         req["system"] += "\n\n" + text
         req["jev_state"] += "\n\n" + text
-        req["version"] = f"v1+{playbook.BRIEF_VERSION}"
+        req["version"] = f"{PROMPT_VERSION}+{playbook.BRIEF_VERSION}"
     return req
 
 
@@ -276,7 +280,7 @@ def ask_one(label: str, cfg: dict, req: dict | str, timeout: float = 120) -> dic
         except Exception as exc:  # noqa: BLE001
             return {"model": label, "model_id": f"rule:{cfg['model']}", "error": f"{type(exc).__name__}: {exc}"}
     if isinstance(req, str):
-        req = {"version": "v1", "system": system_prompt(), "user": req, "schema": SCHEMA, "parse": Decision,
+        req = {"version": PROMPT_VERSION, "system": system_prompt(), "user": req, "schema": SCHEMA, "parse": Decision,
                "jev_state": system_prompt() + "\n\n" + req, "jev_instructions": "", "jev_criteria": {"SELL": "", "HOLD": ""}}
     prompt = req["user"]
     row = {"model": label, "model_id": cfg["model"], "prompt": f"[{req['version']}]\n{prompt}"}

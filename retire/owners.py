@@ -90,14 +90,18 @@ def facts(p: dict | None = None) -> str:
 
 
 def tradeoff(p: dict | None = None) -> str:
-    """How a missed rebound weighs against a deeper loss, for the decision prompts."""
+    """How a missed rebound weighs against a deeper loss, for the decision prompts (risk manager framing:
+    a deep or lasting loss counts for more)."""
     p = _p(p)
-    if p["goal"] == "growth" and not retired(p):
-        return (f"The goal is long-term growth, not a smooth ride: a dip they sit through costs little over "
-                f"{p['years_to_retirement']} years, while selling ahead of a rebound costs return.")
+    weigh = ("A deep or lasting loss costs more than a missed rebound: they can buy back later, but a large "
+             "drawdown takes years to recover. Trimming a holding that later recovers is an acceptable cost of "
+             "protection. Selling on noise is not.")
     if p["goal"] == "income" or retired(p):
-        return ("They rely on this money, so avoiding a large loss matters more than catching every rebound.")
-    return "They want growth but also care about limiting large losses; weigh a missed rebound and a deeper loss evenly."
+        return "They rely on this money, so avoiding a large loss matters more than catching every rebound. " + weigh
+    if p["goal"] == "growth":
+        return (f"The goal is long-term growth over {p['years_to_retirement']} years, so ordinary dips need no "
+                "action. " + weigh)
+    return weigh
 
 
 def cut_rule(p: dict | None = None) -> str:

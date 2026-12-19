@@ -165,11 +165,18 @@ TOOLS = [
          "required": ["decision", "p_lower", "reasoning", "key_facts", "plan"], "additionalProperties": False}},
 ]
 
+# Version of the agent's instructions, logged with every call and plan so backtests can tell them apart.
+# risk-1 (2026-12-19): framed as a risk manager (protect against large, lasting losses), not a P&L trader.
+PROMPT_VERSION = "risk-1"
+
+
 def base_prompt(p: dict | None = None) -> str:
     """The agent's system prompt without the research brief."""
-    return f"""You are the active portfolio manager for {owners.portfolio(p, n_accounts="two")} (Account A and \
-Account B). Your job is to do better than simply holding everything: act when the evidence favours acting. \
-{owners.facts(p)} A holding made an unusual move (or fixed rules flagged a risk) and it may need a \
+    return f"""You are the risk manager for {owners.portfolio(p, n_accounts="two")} (Account A and Account B). \
+Your job is to protect the portfolio from large, lasting losses: a holding breaking down, a position grown too \
+big, risk concentrated in one place. It is not to trade for profit or to beat simply holding. Most alerts need \
+no action; say so plainly. Act when the risk to the portfolio is real, and size the action to that risk, not to \
+a price forecast. {owners.facts(p)} A holding made an unusual move (or fixed rules flagged a risk) and it may need a \
 decision. You can look things up with tools before answering.
 
 How to work:
@@ -194,8 +201,9 @@ come down, use scale_out_25/33/50. If the reason to own it is broken, exit. Say 
 trend, the stock's volatility, and how much of the portfolio is at stake. Concentration and risk to the whole \
 portfolio matter more than any one stock's story.
 - HOLD is a decision too and needs a reason, the same as SELL or TRIM. "No news explains it" is not a reason \
-on its own: a sharp drop with no explanation can be the start of a trend. A missed rebound and a deeper loss both \
-cost return; weigh them evenly over the 20 days. Selling is not final: the money can go back in later.
+on its own: a sharp drop with no explanation can be the start of a trend. A deep or lasting loss costs more than \
+a missed rebound: the owners can buy back later, but a large drawdown takes years to recover. Trimming a holding \
+that later recovers is an acceptable cost of protection. Selling on noise is not.
 - When the brief gives the momentum rule's call, treat it as a tested baseline. Go against it only for a specific reason you can \
 name from the evidence, and say what it is.
 - Be calibrated: p_lower near 0.5 only when the evidence really is balanced; let the trend, the news and the \
@@ -512,7 +520,7 @@ class _AnthropicChat:
         with llmlog.call("anthropic", c["model"], "agent", system=system, prompt=self.messages[-1]["content"],
                          request=body | {"tools": [t["name"] for t in TOOLS]}, ref=ref, alert_id=alert_id,
                          settings={"effort": c["effort"], "max_tokens": 16000, "thinking": "adaptive", "turn": n,
-                                   "tool_calls": tool_calls}) as lc:
+                                   "tool_calls": tool_calls, "prompt": PROMPT_VERSION}) as lc:
             resp = self.client.messages.create(**body)
             lc.anthropic(resp)
         cost = float(lc.rec.get("cost_usd") or 0.0)
@@ -561,7 +569,7 @@ class _OpenRouterChat:
             body, purpose="agent", timeout=c["timeout_seconds"], http=self.http, system=self.messages[0]["content"],
             prompt=self.messages[-1].get("content"), log_request=body | {"tools": [t["name"] for t in TOOLS]},
             ref=ref, alert_id=alert_id, settings={**reasoning, "max_tokens": max_tokens, "turn": n,
-                                                  "tool_calls": tool_calls})
+                                                  "tool_calls": tool_calls, "prompt": PROMPT_VERSION})
         if data.get("error"):
             raise RuntimeError(f"{c['model']} error: {data['error']}")
         ch = (data.get("choices") or [{}])[0]
@@ -664,7 +672,7 @@ class _GeminiChat:
             system=self.system["parts"][0]["text"], prompt=self.contents[-1]["parts"], ref=ref, alert_id=alert_id,
             log_request={k: v for k, v in body.items() if k != "tools"} | {"tools": [t["name"] for t in TOOLS]},
             settings={"effort": c["effort"], "max_tokens": max_tokens, "turn": n, "tool_calls": tool_calls,
-                      "cache": "explicit" if cache else "implicit"})
+                      "cache": "explicit" if cache else "implicit", "prompt": PROMPT_VERSION})
         if not data.get("candidates"):
             raise RuntimeError(f"{self.model} returned no answer: {(data.get('promptFeedback') or {})}")
         cand = data["candidates"][0]
@@ -786,6 +794,7 @@ def review_alert(settings: Settings, alert, closes: pd.DataFrame, reasons: list[
     plan = a.model_dump() | {"reasons": reasons, "accounts": {v: k for k, v in box.alias.items()},
                              "cost_usd": out["cost_usd"], "turns": out["turns"], "seconds": out["seconds"],
                              "sizing": box.sized, "agent": names(settings)[0], "agent_model": cfg(settings)["model"],
+                             "prompt_version": PROMPT_VERSION,
                              "run_ref": out["run_ref"]}   # its turns in the model-call log: ref = run_ref + ":turnN"
     with db.connect() as conn:
         plan_id = db.save_plan(conn, "alert", alert["id"], alert["ticker"], a.decision, a.p_lower, plan, out["tool_log"])
@@ -821,6 +830,7 @@ def review_portfolio(settings: Settings, review: dict, closes: pd.DataFrame, rea
     plan = a.model_dump() | {"reasons": reasons, "accounts": {v: k for k, v in box.alias.items()},
                              "cost_usd": out["cost_usd"], "turns": out["turns"], "seconds": out["seconds"],
                              "sizing": box.sized, "agent": names(settings)[0], "agent_model": cfg(settings)["model"],
+                             "prompt_version": PROMPT_VERSION,
                              "run_ref": out["run_ref"]}   # its turns in the model-call log: ref = run_ref + ":turnN"
     with db.connect() as conn:
         plan_id = db.save_plan(conn, "weekly", None, None, a.decision, a.p_lower, plan, out["tool_log"])

@@ -58,8 +58,9 @@ cp portfolio.example.yaml portfolio.yaml   # your real holdings (git-ignored)
 
 Every alert email shows the **momentum rule** (`retire/momentum.py`: SELL a drop when the price is below its
 50-day average, otherwise HOLD; free). The **Gemini 4 Neon agent** then investigates every emailed alert
-(`escalation.every_alert`) and its plan follows in a second email. It is prompted as an active portfolio manager
-whose job is to beat simply holding, and its brief includes the momentum call, the 50-day average, risk flags, the
+(`escalation.every_alert`) and its plan follows in a second email. It is prompted as a risk manager (instructions
+version risk-1): protect against large, lasting losses and concentration, not trade for profit, and most alerts
+need no action. Its brief includes the momentum call, the 50-day average, risk flags, the
 market regime, cash and sector weights, other alerts that day, earnings dates and peer news. The one-shot models (Claude Opus, Gemini, Jev, GPT-6.3 Astra via OpenRouter) are set
 `live: false` since 2026-12-18, so they only run in backtests. Live calls are scored
 at 5 and 20 trading days by the learning loop (`retire learn --show`). Backtests use `retire evalset` (historical
