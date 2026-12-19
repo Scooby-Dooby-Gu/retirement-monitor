@@ -84,6 +84,9 @@ alerts, no news) and count a repeat SELL of a stock already sold as no trade.
 - `decisions.enabled: true` in `config.yaml` asks the models automatically after each live alert
   (logged only; the email is unchanged).
 - `retire regime --dry-run` shows the monthly market regime (hold 100/75/50%) and 50-day buy-back emails.
+- Orders at the broker are off (`broker.enabled: false`). When on, `retire plans approve N` runs every guard in
+  `retire/broker.py` per account, shows the LIMIT DAY sells, and sends them only after you type the total shares;
+  `retire orders` lists orders and refusals. Mode `fake` sends nothing anywhere; the Schwab adapter is not built yet.
 - `retire breadth build` fetches missing Massive days and rebuilds our S&P 500 breadth (the nightly job does this);
   `retire breadth compare` prints the full comparison with the GitHub set.
 - Test the agent itself on past alerts: `retire evalset-news` adds the news known at each case's time to a test

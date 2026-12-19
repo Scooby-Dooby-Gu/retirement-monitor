@@ -336,6 +336,11 @@ def cmd_plans(settings, args) -> None:
             if db.get_plan(conn, args.id) is None:
                 sys.exit(f"no plan #{args.id}")
             db.set_plan_status(conn, args.id, "approved" if args.action == "approve" else "rejected", args.note or "")
+            from . import broker
+            if args.action == "approve" and broker.cfg(settings)["enabled"]:
+                conn.commit()
+                _approve_orders(settings, conn, args.id)
+                return
             print(f"Plan #{args.id} {args.action}d. Nothing was traded; place any trades at the broker yourself.")
             return
         rows = [db.get_plan(conn, args.id)] if args.id else db.list_plans(conn, None if args.all else "pending")
@@ -356,6 +361,84 @@ def cmd_plans(settings, args) -> None:
         if args.id:
             print(f"    Why: {p['reasoning']}\n    Revisit if: {p['plan']['revisit_if']}\n"
                   f"    Escalated because: {'; '.join(p['reasons'])}\n    Lookups: {', '.join(p['tools_used'])}")
+
+
+def _approve_orders(settings, conn, plan_id: int, ask=input) -> None:
+    """After approval: run every guard per account without sending, show the orders, ask for the total share
+    count typed back, then send each through the gate (retire/broker.py)."""
+    from . import broker
+
+    c = broker.cfg(settings)
+    try:
+        brk = broker.get_broker(settings)
+    except broker.NotConfigured as exc:
+        print(f"Plan #{plan_id} approved. No order sent: {exc}")
+        return
+    plan = db.get_plan(conn, plan_id)
+    accounts = broker.accounts_in_plan(plan)
+    if not accounts:
+        print(f"Plan #{plan_id} approved. It has no sell or buy steps with shares; nothing to send.")
+        return
+    print(f"Plan #{plan_id} approved. Broker mode: {c['mode']}. Checking each order (nothing sent yet):")
+    ready, total = [], 0
+    for acct in accounts:
+        for r in broker.place_order(conn, settings, brk, plan_id, acct, confirmed=True, send=False):
+            o = r.get("order") or {}
+            if r["outcome"] == "refused":
+                print(f"  REFUSED {acct} {r['ticker'] or ''}: {r['failed_check']}: {r['detail']}")
+                continue
+            est = r["preview"].get("estimated_proceeds")
+            print(f"  {acct:<10} {o['side'].upper()} {o['shares']} {o['ticker']} {o['order_type']} {o['limit_price']:.2f} "
+                  f"{o['duration']}  est. ${est:,.2f}")
+            for w in r.get("warnings") or []:
+                print(f"             ! {w}")
+            ready.append(acct)
+            total += o["shares"]
+    if not ready:
+        print("No order passed the checks; nothing sent.")
+        return
+    if c["mode"] == "preview":
+        print("Mode is preview: nothing is sent.")
+        return
+    typed = ask(f"Type the total shares ({total}) to send these orders, anything else to stop: ").strip()
+    if typed != str(total):
+        print("Not confirmed; nothing sent.")
+        return
+    for acct in dict.fromkeys(ready):
+        for r in broker.place_order(conn, settings, brk, plan_id, acct, confirmed=True):
+            what = f"{acct} {r['ticker'] or ''}"
+            if r["outcome"] == "sent":
+                print(f"  SENT {what}: order #{r['order_id']} ({r['broker_id']}), {r['status']}")
+            else:
+                print(f"  {r['outcome'].upper()} {what}: {r.get('failed_check') or ''} {r.get('detail') or ''}")
+        conn.commit()
+
+
+def cmd_orders(settings, args) -> None:
+    """Orders sent for approved plans (retire/broker.py); sync = update open ones from the broker."""
+    from . import broker
+
+    with db.connect() as conn:
+        broker.ensure_schema(conn)
+        if args.action == "sync":
+            for oid, st in broker.sync(conn, broker.get_broker(settings), settings):
+                print(f"order #{oid}: {st}")
+        rows = conn.execute("SELECT * FROM orders ORDER BY id DESC LIMIT ?", (args.limit,)).fetchall()
+        refused = conn.execute("SELECT * FROM order_audit WHERE outcome = 'refused' ORDER BY id DESC LIMIT ?",
+                               (args.limit,)).fetchall()
+    if not rows:
+        print("No orders sent.")
+    for o in rows:
+        fill = f", filled {o['filled']} at {o['avg_price']:.2f}" if o["filled"] else ""
+        print(f"#{o['id']} {o['created_at'][:16]} [{o['mode']}] plan #{o['plan_id']} {o['account']} {o['side']} "
+              f"{o['shares']} {o['ticker']} {o['order_type']} {o['limit_price']:.2f} {o['duration']}: "
+              f"{o['status']}{fill}{' - ' + o['detail'] if o['detail'] else ''}")
+    if refused:
+        print("Recent refusals:")
+        for a in refused:
+            check = next((c for c in json.loads(a["checks"]) if not c["ok"]), {})
+            print(f"  {a['created_at'][:16]} plan #{a['plan_id']} {a['account'] or ''} {a['ticker'] or ''}: "
+                  f"{a['failed_check']}: {check.get('detail', '')}")
 
 
 def cmd_trades(settings, args) -> None:
@@ -763,6 +846,9 @@ def main(argv: list[str] | None = None) -> None:
     rg = sub.add_parser("regime", help="market regime (monthly) and 50-day buy-back signals; emails")
     rg.add_argument("--dry-run", action="store_true", help="write the emails to out/ instead of sending")
     rg.add_argument("--force", action="store_true", help="send the monthly regime email even if already sent")
+    od = sub.add_parser("orders", help="orders sent for approved plans (broker: block in config.yaml)")
+    od.add_argument("action", choices=["list", "sync"], nargs="?", default="list")
+    od.add_argument("--limit", type=int, default=20)
     bb = sub.add_parser("breadth", help="own S&P 500 breadth from Massive: build (nightly job) or compare "
                                         "with the GitHub set")
     bb.add_argument("action", choices=["build", "compare"], nargs="?", default="build")
@@ -810,7 +896,7 @@ def main(argv: list[str] | None = None) -> None:
     {"status": cmd_status, "check": cmd_check, "recap": cmd_recap, "tick": cmd_tick, "test-email": cmd_test_email,
      "bench": cmd_bench, "install-schedule": cmd_install_schedule, "prices": cmd_prices, "risk": cmd_risk,
      "decide": cmd_decide, "backtest": cmd_backtest, "evalset": cmd_evalset, "usage": cmd_usage, "llm-log": cmd_llm_log, "plans": cmd_plans, "trades": cmd_trades,
-     "escalate": cmd_escalate, "weekly": cmd_weekly, "learn": cmd_learn, "regime": cmd_regime, "breadth": cmd_breadth,
+     "escalate": cmd_escalate, "weekly": cmd_weekly, "learn": cmd_learn, "regime": cmd_regime, "breadth": cmd_breadth, "orders": cmd_orders,
      "lead": cmd_lead, "papers": cmd_papers, "traces": cmd_traces,
      "agent-backtest": cmd_agent_backtest,
      "evalset-news": cmd_evalset_news, "evalset-key": cmd_evalset_key}[args.cmd](settings, args)

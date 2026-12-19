@@ -194,3 +194,30 @@ breadth:                          # the agent's market_regime tool (retire/bread
   primary: own                    # own = our nightly Massive build (retire/breadth_build.py); repo = GitHub set only
   fallback: repo                  # dates our build lacks (before its warm-up, or when it is behind) use the GitHub set
   build_time: "17:30"             # nightly build, trading days, Eastern; catches up missed days on the next run
+
+# Orders at the broker for approved plans (retire/broker.py). Off: plans are emailed and you trade by hand.
+# When on, `retire plans approve N` shows each order with any warnings and sends it only after you type the total
+# share count. The agent has no order tool.
+broker:
+  enabled: false
+  mode: fake                      # fake (nothing leaves this Mac) | preview (Schwab previews, nothing sent) | live
+  accounts: all                   # every account in portfolio.yaml, or a list of its account ids
+  sell_limit: bid                 # limit price: bid, or mid (between bid and ask)
+  order_type: LIMIT               # only LIMIT DAY orders pass the gate
+  duration: DAY
+  # Orders you approve yourself: no policy limits. Always checked: a sell no bigger than the position, a usable
+  # bid/ask, no second order for the same plan step, the broker's preview. These only add a warning beside the order:
+  approved:
+    warn_spread_pct: 0.5          # (ask - bid) / mid wider than this
+    warn_price_move_pct: 3.0      # mid vs the price when the plan was proposed
+    warn_order_dollars: 25000
+    warn_plan_age_minutes: 30
+  # Autonomous orders (no human confirmation): NOT BUILT, no code path sends one. When built, every order must
+  # pass these limits (broker.autonomous_limits).
+  autonomous:
+    enabled: false
+    max_fraction_per_order: 1.0   # of the live position
+    max_dollars_per_day: 25000    # per account
+    sells_only: true
+    max_spread_pct: 0.5
+    max_price_move_pct: 3.0
