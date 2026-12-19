@@ -160,7 +160,13 @@ def escalate_alert(settings: Settings, alert_id: int, reasons: list[str], closes
         p = agent.plan_for_email(settings, db.get_plan(conn, out["plan_id"]))
     a = out["answer"]
     title = f"{alert['ticker']}: {agent.names(settings)[1]} proposes {a.decision}"
-    html = notify.render("plan.html", p=p, title=title, when=alert["date"])
+    from . import approvals
+    try:
+        code = approvals.code_for_email(settings, out["plan_id"])
+    except Exception:  # noqa: BLE001  (never cost the plan email)
+        log.exception("approval code for plan %s failed", out["plan_id"])
+        code = None
+    html = notify.render("plan.html", p=p, title=title, when=alert["date"], approve_code=code)
     where = notify.deliver(f"{title} (plan #{out['plan_id']}, needs your OK)", html,
                            kind=f"plan-{out['plan_id']}", dry_run=dry_run)
     log.info("Agent plan %s for alert %s: %s, $%.2f, %s", out["plan_id"], alert_id, a.decision, out["cost_usd"], where)

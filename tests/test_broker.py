@@ -234,18 +234,27 @@ def test_no_agent_tool_can_reach_the_broker():
     assert not any("broker" in n or "order" in n for n in dir(agent.Toolbox))
 
 
-def test_approve_command_shows_orders_and_needs_the_typed_total(conn, monkeypatch, capsys):
+def test_approve_command_asks_shares_per_account(conn, monkeypatch, capsys):
     from retire import cli
     s = settings()
     brk = fake()
     monkeypatch.setattr(broker, "get_broker", lambda st, closes=None: brk)
     monkeypatch.setattr(broker, "_now", lambda: NOW)
     pid = plan(conn)
-    cli._approve_orders(s, conn, pid, ask=lambda prompt: "41")           # wrong total
+    prompts = []
+    answers = iter(["99"])                                                   # more than the plan's
+    cli._approve_orders(s, conn, pid, ask=lambda p: prompts.append(p) or next(answers))
     assert not brk.sent and "Not confirmed" in capsys.readouterr().out
-    cli._approve_orders(s, conn, pid, ask=lambda prompt: "42")
+    answers = iter(["", ""])                                                 # skip both
+    cli._approve_orders(s, conn, pid, ask=lambda p: next(answers))
+    assert not brk.sent and "Not confirmed" in capsys.readouterr().out
+    answers = iter(["20", "0"])                                              # fewer in one, skip the other
+    cli._approve_orders(s, conn, pid, ask=lambda p: next(answers))
     out = capsys.readouterr().out
-    assert len(brk.sent) == 2 and out.count("SENT") == 2
+    assert [o.shares for o in brk.sent] == [20] and "SKIPPED" in out and "up to" in prompts[0]
+    answers = iter(["12"])                                                   # later: the skipped one only
+    cli._approve_orders(s, conn, pid, ask=lambda p: next(answers))
+    assert [o.shares for o in brk.sent] == [20, 12]
 
 
 def test_only_the_approve_command_calls_the_gate():
@@ -254,8 +263,8 @@ def test_only_the_approve_command_calls_the_gate():
     from pathlib import Path
     root = Path(broker.__file__).parent
     callers = sorted(p.name for p in root.glob("*.py") if p.name != "broker.py" and "place_order(" in p.read_text())
-    assert callers == ["cli.py"]
+    assert callers == ["approvals.py", "cli.py"]
     assert "autonomous" not in (root / "cli.py").read_text()               # no autonomous path is wired
     from retire import cli
     src = inspect.getsource(cli._approve_orders)
-    assert src.index("ask(") < src.index("confirmed=True):")      # the send comes after the typed total
+    assert src.index("ask(") < src.index("confirmed=True, shares=")   # the send comes after the typed counts

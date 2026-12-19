@@ -291,7 +291,8 @@ def autonomous_limits(c: dict, *, side: str, shares: int, held: float, dollars: 
 
 
 def place_order(conn, settings: Settings, broker: Broker, plan_id: int, account: str, *, confirmed: bool,
-                send: bool = True, now: datetime | None = None, closes=None, profile: str = "approved") -> list[dict]:
+                send: bool = True, now: datetime | None = None, closes=None, profile: str = "approved",
+                shares: dict[str, int] | None = None) -> list[dict]:
     """The only way an order reaches a broker. For each step of the plan in `account`, run the checks in a fixed
     order and stop at the first that fails.
 
@@ -301,6 +302,8 @@ def place_order(conn, settings: Settings, broker: Broker, plan_id: int, account:
     Policy limits depend on the profile. 'approved' (you typed the confirmation): none enforced; each is shown
     as a warning beside the order. 'autonomous': `autonomous_limits` enforced, and refused outright while
     broker.autonomous.enabled is false (it is; no code path uses this profile yet).
+    `shares` ({ticker: n}) sends n shares instead of the plan's count: n may be smaller, never larger; a ticker
+    missing from it, or 0, is skipped (no result). None sends every step at the plan's count.
     With send=False (and in mode 'preview') it stops after the broker's preview. Returns one result per step:
     {ticker, outcome, failed_check, checks, warnings, order, preview, order_id}."""
     ensure_schema(conn)
@@ -354,6 +357,17 @@ def place_order(conn, settings: Settings, broker: Broker, plan_id: int, account:
     for s in steps:
         checks[:] = list(base)
         warnings: list[str] = []
+        qty = int(s["shares"])
+        if shares is not None:
+            want = int(shares.get(s["ticker"]) or 0)
+            if want == 0:
+                continue
+            if not ok("shares_within_plan", 0 < want <= qty,
+                      f"{want} shares asked but the plan has {qty} for {s['ticker']} in {account}"):
+                results.append(refuse(Order(plan_id, account, s["ticker"], s["action"], want,
+                                            str(c["order_type"]).upper(), str(c["duration"]).upper(), None)))
+                continue
+            qty = want
         try:
             quote = broker.quote(s["ticker"])
             held = broker.positions(account).get(s["ticker"], 0.0)
@@ -365,12 +379,12 @@ def place_order(conn, settings: Settings, broker: Broker, plan_id: int, account:
         bid, ask, mid = quote.get("bid"), quote.get("ask"), quote.get("mid")
         if not ok("bid_ask_present", bool(bid) and bool(ask) and bid > 0 and ask >= bid,
                   f"no usable bid/ask for {s['ticker']} (bid {bid}, ask {ask}): pre-market, a halt, or no quote"):
-            results.append(refuse(Order(plan_id, account, s["ticker"], side, int(s["shares"]),
+            results.append(refuse(Order(plan_id, account, s["ticker"], side, qty,
                                         str(c["order_type"]).upper(), str(c["duration"]).upper(), None)))
             continue
         spread_pct = (ask - bid) / mid * 100
         limit = limit_price(side, bid, ask, c["sell_limit"])
-        order = Order(plan_id, account, s["ticker"], side, int(s["shares"]), str(c["order_type"]).upper(),
+        order = Order(plan_id, account, s["ticker"], side, qty, str(c["order_type"]).upper(),
                       str(c["duration"]).upper(), limit if str(c["order_type"]).upper() == "LIMIT" else None)
         if not ok("limit_day_order", order.order_type == "LIMIT" and order.duration == "DAY"
                   and order.limit_price and order.limit_price > 0,

@@ -221,3 +221,17 @@ broker:
     sells_only: true
     max_spread_pct: 0.5
     max_price_move_pct: 3.0
+
+# Approving plans by email from a phone (retire/approvals.py). Needs broker.enabled too. Two replies: APPROVE with
+# the plan email's one-time code (you get a live preview back), then SEND with the total shares and a 6-digit code
+# from your authenticator app (`retire approvals setup`). Inbox read over IMAP: IMAP_HOST, IMAP_USER, IMAP_PASSWORD
+# in .env (default: the SMTP account). Polled every minute by launchd while a plan is waiting.
+approvals:
+  email_enabled: false
+  poll_seconds: 60
+  code_ttl_hours: 24              # the APPROVE code in a plan email
+  preview_ttl_minutes: 15         # SEND must come within this of the preview
+  # if_present: a reply carrying an Authentication-Results header must show dkim=pass or spf=pass for your domain
+  # (any fail is rejected); one without the header (Gmail's own-account mail, you replying to yourself) is
+  # accepted on sender plus both codes. "always" requires the header; "off" skips the check.
+  require_auth: if_present

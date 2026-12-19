@@ -3,6 +3,14 @@
 {% block title %}{{ title }}{% endblock %}
 {% block body %}
 {% include "_plan.html" %}
+{% if approve_code %}
+<tr><td style="padding:0 24px 16px 24px;font-size:14px;line-height:1.5;">
+<b>To approve from your phone</b>, reply with this on the first line:<br>
+<code>APPROVE {{ p.id }} {{ approve_code }}</code><br>
+You will get a live preview of the orders back, and send them with your authenticator code. The code works once,
+for 24 hours.
+</td></tr>
+{% endif %}
 <tr><td style="padding:0 24px 16px 24px;font-size:12px;line-height:1.5;color:#8a857c;">
 An automated second opinion from {{ p.agent }}, which looked things up before answering. In back-tests on past
 alerts, no model reliably beat simple rules. Not advice.

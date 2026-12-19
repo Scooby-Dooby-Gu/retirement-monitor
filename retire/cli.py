@@ -364,8 +364,8 @@ def cmd_plans(settings, args) -> None:
 
 
 def _approve_orders(settings, conn, plan_id: int, ask=input) -> None:
-    """After approval: run every guard per account without sending, show the orders, ask for the total share
-    count typed back, then send each through the gate (retire/broker.py)."""
+    """After approval: run every guard per account without sending, show the orders, ask for each order's share
+    count (up to the plan's; 0 or Enter skips it), then send through the gate (retire/broker.py)."""
     from . import broker
 
     c = broker.cfg(settings)
@@ -379,8 +379,9 @@ def _approve_orders(settings, conn, plan_id: int, ask=input) -> None:
     if not accounts:
         print(f"Plan #{plan_id} approved. It has no sell or buy steps with shares; nothing to send.")
         return
+    owners = {p.account: p.owner for p in settings.positions}
     print(f"Plan #{plan_id} approved. Broker mode: {c['mode']}. Checking each order (nothing sent yet):")
-    ready, total = [], 0
+    ready = []
     for acct in accounts:
         for r in broker.place_order(conn, settings, brk, plan_id, acct, confirmed=True, send=False):
             o = r.get("order") or {}
@@ -392,26 +393,52 @@ def _approve_orders(settings, conn, plan_id: int, ask=input) -> None:
                   f"{o['duration']}  est. ${est:,.2f}")
             for w in r.get("warnings") or []:
                 print(f"             ! {w}")
-            ready.append(acct)
-            total += o["shares"]
+            ready.append(o)
     if not ready:
         print("No order passed the checks; nothing sent.")
         return
     if c["mode"] == "preview":
         print("Mode is preview: nothing is sent.")
         return
-    typed = ask(f"Type the total shares ({total}) to send these orders, anything else to stop: ").strip()
-    if typed != str(total):
-        print("Not confirmed; nothing sent.")
+    want: dict[str, dict[str, int]] = {}
+    for o in ready:
+        typed = ask(f"Shares for {owners.get(o['account'], o['account'])} {o['ticker']} (up to {o['shares']}; "
+                    "0 or Enter skips): ").strip() or "0"
+        if not typed.isdigit() or int(typed) > o["shares"]:
+            print(f"Not confirmed ({typed!r} is not a number from 0 to {o['shares']}); nothing sent.")
+            return
+        want.setdefault(o["account"], {})[o["ticker"]] = int(typed)
+    if not any(n for d in want.values() for n in d.values()):
+        print("Not confirmed (0 shares everywhere); nothing sent.")
         return
-    for acct in dict.fromkeys(ready):
-        for r in broker.place_order(conn, settings, brk, plan_id, acct, confirmed=True):
+    for acct, counts in want.items():
+        for t, n in counts.items():
+            if not n:
+                print(f"  SKIPPED {acct} {t}")
+        if not any(counts.values()):
+            continue
+        for r in broker.place_order(conn, settings, brk, plan_id, acct, confirmed=True, shares=counts):
             what = f"{acct} {r['ticker'] or ''}"
             if r["outcome"] == "sent":
-                print(f"  SENT {what}: order #{r['order_id']} ({r['broker_id']}), {r['status']}")
+                print(f"  SENT {what}: {r['order']['shares']} shares, order #{r['order_id']} ({r['broker_id']}), "
+                      f"{r['status']}")
             else:
                 print(f"  {r['outcome'].upper()} {what}: {r.get('failed_check') or ''} {r.get('detail') or ''}")
         conn.commit()
+
+
+def cmd_approvals(settings, args) -> None:
+    """Approving plans by email (retire/approvals.py): setup = make the authenticator secret; check = one poll."""
+    from . import approvals
+
+    if args.action == "setup":
+        path = approvals.setup(rotate=args.rotate)
+        print(f"APPROVAL_TOTP_SECRET written to .env (not shown). Open {path} on this Mac, add it to your "
+              "authenticator app, then delete the file.")
+        return
+    out = approvals.check(settings, force=args.action == "check" and not args.quiet)
+    if not args.quiet or out.get("accepted") or out.get("rejected"):
+        print(json.dumps(out, indent=2, default=str))
 
 
 def cmd_orders(settings, args) -> None:
@@ -650,6 +677,13 @@ def cmd_install_schedule(settings, args) -> None:
     local = ROOT / "launchd" / f"{LABEL}.plist"
     local.write_bytes(plistlib.dumps(plist))
     print(f"Wrote {local}")
+    # Email approvals: a light poll every minute; it exits at once unless email approvals are on and a plan waits.
+    poll = plist | {"Label": LABEL + ".approvals", "StartInterval": 60, "RunAtLoad": False,
+                    "ProgramArguments": [str(ROOT / ".venv/bin/python"), "-m", "retire", "approvals", "check",
+                                         "--quiet"]}
+    local_poll = ROOT / "launchd" / f"{LABEL}.approvals.plist"
+    local_poll.write_bytes(plistlib.dumps(poll))
+    print(f"Wrote {local_poll}")
     # Don't backfill: the first recap should be for the month that ends after installing.
     y, m = jobs.previous_month(datetime.now(settings.tz).date())
     with db.connect() as conn:
@@ -657,12 +691,15 @@ def cmd_install_schedule(settings, args) -> None:
             db.record_run(conn, "recap", f"{y}-{m:02d}", "ok", "skipped: before install")
     target = Path.home() / "Library/LaunchAgents" / local.name
     if not args.load:
-        print(f"To activate:  cp {local} {target} && launchctl load {target}")
+        print(f"To activate:  cp {local} {local_poll} ~/Library/LaunchAgents/ && launchctl load {target} "
+              f"&& launchctl load {target.with_name(local_poll.name)}")
         return
-    target.write_bytes(local.read_bytes())
-    subprocess.run(["launchctl", "unload", str(target)], capture_output=True)
-    subprocess.run(["launchctl", "load", str(target)], check=True)
-    print(f"Loaded {target}; runs every 15 minutes.")
+    for src in (local, local_poll):
+        dst = Path.home() / "Library/LaunchAgents" / src.name
+        dst.write_bytes(src.read_bytes())
+        subprocess.run(["launchctl", "unload", str(dst)], capture_output=True)
+        subprocess.run(["launchctl", "load", str(dst)], check=True)
+    print(f"Loaded {target} (every 15 minutes) and the approvals poll (every minute).")
 
 
 def cmd_lead(settings, args) -> None:
@@ -846,6 +883,10 @@ def main(argv: list[str] | None = None) -> None:
     rg = sub.add_parser("regime", help="market regime (monthly) and 50-day buy-back signals; emails")
     rg.add_argument("--dry-run", action="store_true", help="write the emails to out/ instead of sending")
     rg.add_argument("--force", action="store_true", help="send the monthly regime email even if already sent")
+    ap = sub.add_parser("approvals", help="approve plans by email: setup (authenticator) or check (one poll)")
+    ap.add_argument("action", choices=["check", "setup"], nargs="?", default="check")
+    ap.add_argument("--quiet", action="store_true", help="check: only when something is pending; print only results")
+    ap.add_argument("--rotate", action="store_true", help="setup: replace an existing secret")
     od = sub.add_parser("orders", help="orders sent for approved plans (broker: block in config.yaml)")
     od.add_argument("action", choices=["list", "sync"], nargs="?", default="list")
     od.add_argument("--limit", type=int, default=20)
@@ -896,7 +937,7 @@ def main(argv: list[str] | None = None) -> None:
     {"status": cmd_status, "check": cmd_check, "recap": cmd_recap, "tick": cmd_tick, "test-email": cmd_test_email,
      "bench": cmd_bench, "install-schedule": cmd_install_schedule, "prices": cmd_prices, "risk": cmd_risk,
      "decide": cmd_decide, "backtest": cmd_backtest, "evalset": cmd_evalset, "usage": cmd_usage, "llm-log": cmd_llm_log, "plans": cmd_plans, "trades": cmd_trades,
-     "escalate": cmd_escalate, "weekly": cmd_weekly, "learn": cmd_learn, "regime": cmd_regime, "breadth": cmd_breadth, "orders": cmd_orders,
+     "escalate": cmd_escalate, "weekly": cmd_weekly, "learn": cmd_learn, "regime": cmd_regime, "breadth": cmd_breadth, "orders": cmd_orders, "approvals": cmd_approvals,
      "lead": cmd_lead, "papers": cmd_papers, "traces": cmd_traces,
      "agent-backtest": cmd_agent_backtest,
      "evalset-news": cmd_evalset_news, "evalset-key": cmd_evalset_key}[args.cmd](settings, args)

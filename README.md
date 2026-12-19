@@ -87,6 +87,10 @@ alerts, no news) and count a repeat SELL of a stock already sold as no trade.
 - Orders at the broker are off (`broker.enabled: false`). When on, `retire plans approve N` runs every guard in
   `retire/broker.py` per account, shows the LIMIT DAY sells, and sends them only after you type the total shares;
   `retire orders` lists orders and refusals. Mode `fake` sends nothing anywhere; the Schwab adapter is not built yet.
+- Approving by email (`approvals.email_enabled`, off): reply to a plan email with `APPROVE <plan> <code>`; a
+  live preview comes back in the same thread; reply `SEND <plan> S19 V27 <authenticator code>` (shares per account) within 15
+  minutes, or `STOP <plan>`. `retire approvals setup` makes the authenticator secret; launchd polls the inbox every
+  minute (`retire approvals check`).
 - `retire breadth build` fetches missing Massive days and rebuilds our S&P 500 breadth (the nightly job does this);
   `retire breadth compare` prints the full comparison with the GitHub set.
 - Test the agent itself on past alerts: `retire evalset-news` adds the news known at each case's time to a test

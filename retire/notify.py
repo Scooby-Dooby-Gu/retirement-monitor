@@ -69,12 +69,16 @@ def _smtp_send(msg: EmailMessage) -> None:
         s.send_message(msg)
 
 
-def _message(subject: str, html: str) -> EmailMessage:
+def _message(subject: str, html: str, headers: dict | None = None) -> EmailMessage:
     msg = EmailMessage()
     msg["Subject"] = subject
     msg["From"] = env("EMAIL_FROM") or env("SMTP_USER")
     msg["To"] = ", ".join(recipients())
     msg["Message-ID"] = make_msgid(domain="retirement-monitor.local")
+    msg["X-Retire-Monitor"] = "1"   # replies are read for plan approvals; our own emails are never commands
+    for k, v in (headers or {}).items():   # e.g. In-Reply-To / References, to stay in an email thread
+        if v:
+            msg[k] = v
     msg.set_content(_plain(html))
     msg.add_alternative(html, subtype="html")
     return msg
@@ -88,7 +92,8 @@ def file_mode() -> bool:
     return env("EMAIL_MODE").lower() == "file"
 
 
-def send(subject: str, html: str, kind: str, dry_run: bool = False, retry: bool = True) -> str:
+def send(subject: str, html: str, kind: str, dry_run: bool = False, retry: bool = True,
+         headers: dict | None = None) -> str:
     """Send to everyone in EMAIL_TO, retrying transient failures. Returns where it went; raises if it couldn't.
 
     Missing SMTP settings raise NotConfigured (so deliver() keeps the email in the outbox) instead of quietly
@@ -105,7 +110,7 @@ def send(subject: str, html: str, kind: str, dry_run: bool = False, retry: bool 
 
     waits = RETRY_WAITS if retry else ()
     for attempt in range(len(waits) + 1):
-        msg = _message(subject, html)  # fresh Message-ID per attempt
+        msg = _message(subject, html, headers)  # fresh Message-ID per attempt
         try:
             _smtp_send(msg)
             break
@@ -119,11 +124,11 @@ def send(subject: str, html: str, kind: str, dry_run: bool = False, retry: bool 
     return f"emailed {msg['To']}"
 
 
-def deliver(subject: str, html: str, kind: str, dry_run: bool = False) -> str:
+def deliver(subject: str, html: str, kind: str, dry_run: bool = False, headers: dict | None = None) -> str:
     """Like send(), but never raises for a delivery problem: an email that can't go out now is
     saved to the outbox and retried by flush_outbox() on the next tick."""
     try:
-        return send(subject, html, kind, dry_run=dry_run)
+        return send(subject, html, kind, dry_run=dry_run, headers=headers)
     except Exception as e:  # noqa: BLE001
         if dry_run:
             raise
