@@ -81,12 +81,15 @@ class Book:
         total = values.sum() + cash
         w = values / total
         var_p = float(w @ self.cov @ w)
-        contrib = (w * (self.cov @ w)) / var_p * 100 if var_p > 0 else np.zeros(len(w))
+        contrib = ((w * (self.cov @ w)) / var_p * 100 if var_p > 0 else np.zeros(len(w))) if math.isfinite(var_p) \
+            else np.full(len(w), np.nan)     # a NaN/inf price: no share of risk, so no rule passes
         i = self.tickers.index(ticker)
         sector = self.s.benchmark(ticker)
         sector_w = sum(w[j] for j, t in enumerate(self.tickers) if self.s.benchmark(t) == sector) * 100
-        # Historical 1-day 95% VaR of the whole portfolio (cash = no risk), as % of the total.
-        port = sum(qty[t] * self.hist[t] for t in self.tickers) + cash
+        # Historical 1-day 95% VaR of the whole portfolio (cash = no risk), as % of the total. Today's positions at
+        # today's prices (self.price, which may override the last close) replayed over the past returns, so these
+        # history-based figures describe the same book as the weights above.
+        port = sum(qty[t] * self.hist[t] * self._scale(t) for t in self.tickers) + cash
         pr = port.pct_change().dropna()
         var = float(-np.quantile(pr, 0.05) * 100) if len(pr) > 20 else float("nan")
         # Recent volatility: zero-mean EWMA of daily returns, 20-day half-life (Harvey et al. 2018's default).
@@ -94,6 +97,10 @@ class Book:
         return {"weight_pct": float(w[i] * 100), "share_of_risk_pct": float(contrib[i]), "sector_weight_pct": float(sector_w),
                 "portfolio_var95_1d_pct": var, "portfolio_vol_pct": math.sqrt(var_p) * 100,
                 "portfolio_vol_recent_pct": fast}
+
+    def _scale(self, t: str) -> float:
+        last = float(self.hist[t].iloc[-1])
+        return self.price[t] / last if math.isfinite(last) and last > 0 else 1.0
 
     def shares_for(self, ticker: str, ok) -> int | None:
         """Fewest whole shares to sell so that ok(metrics) is true (binary search; metrics move one way).
@@ -115,6 +122,8 @@ class Book:
         """Pro rata across accounts, whole shares, never more than an account holds."""
         held = self.by_account[ticker]
         total = sum(held.values())
+        if not total or shares <= 0:
+            return {}
         exact = {a: shares * q / total for a, q in held.items()} if total else {}
         out = {a: int(math.floor(x)) for a, x in exact.items()}
         rest = shares - sum(out.values())
@@ -138,7 +147,7 @@ def candidates(settings: Settings, closes: pd.DataFrame, ticker: str, prices: di
     out: dict[str, dict] = {}
 
     def add(name, shares, rule, note=None):
-        if shares is None:
+        if shares is None or not math.isfinite(b.price[ticker]):
             out[name] = {"rule": rule, "shares_to_sell": None, "feasible": False, "by_account": {},
                          "note": "selling all of this holding still doesn't meet this rule, or the figure "
                                  "can't be computed from the price history; not usable as a sizing method"}
