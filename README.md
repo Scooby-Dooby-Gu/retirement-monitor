@@ -5,8 +5,9 @@ Keeps the two account owners (Owner A and Owner B) up to date on the retirement 
 - **Swing alerts:** checks every 15 minutes from 9:45 to 3:45 ET, plus 4:15, on trading days. Emails only when a holding moves
   sharply *relative to its sector* (so macro/sector days stay quiet), or by 8% or more on any day, with a news
   summary from local Gemma.
-- **Agent plans:** an AI agent (Gemini 4 Neon by default) investigates each alert and emails a SELL / TRIM / HOLD plan.
-  Nothing is traded. Every plan is scored on paper against doing nothing, whether or not you follow it.
+- **Agent plans:** an AI agent (Gemini 4 Neon by default) investigates each alert as a risk manager and emails a
+  SELL / TRIM / HOLD plan. Nothing is traded unless you turn broker orders on (off by default) and confirm each
+  one. Every plan is scored on paper against doing nothing, whether or not you follow it.
 - **Monthly recap:** on the 1st, the previous month's performance vs. S&P 500 / Nasdaq, with a short narrative.
 
 ## How it works
@@ -51,7 +52,7 @@ cp portfolio.example.yaml portfolio.yaml   # your real holdings (git-ignored)
 .venv/bin/python -m retire check --force FIG --dry-run  # force a triage to see an alert email
 .venv/bin/python -m retire recap --month 2026-08 --dry-run
 .venv/bin/python -m retire bench                        # model speed + JSON validity on the triage task
-.venv/bin/python -m pytest -q
+.venv/bin/python -m pytest tests/ -q                   # the test suite (see Tests below)
 ```
 
 ## Momentum rule and the agent's plan
@@ -73,7 +74,7 @@ alerts, no news) and count a repeat SELL of a stock already sold as no trade.
 .venv/bin/python -m retire risk              # volatility, beta, 95% VaR/CVaR, drawdown, risk contribution
 .venv/bin/python -m retire decide            # ask the live models (now the momentum rule only) for SELL/HOLD on every alert
 .venv/bin/python -m retire decide --show     # read the logged decisions and reasoning
-.venv/bin/python -m retire backtest          # score them at 1, 5 and 20 trading days and rank the models
+.venv/bin/python -m retire backtest          # risk scorecard first, then hit rate and dollars at 1-120 trading days
 ```
 
 - `decide` needs `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` in `.env` and
@@ -101,8 +102,14 @@ alerts, no news) and count a repeat SELL of a stock already sold as no trade.
   move -> data/eval.db), then `retire --db data/eval.db decide --models opus jev astra` and
   `retire --db data/eval.db backtest`. (A v2 prompt with base rates and a second probability was tried on
   2026-12-10, did worse, and was removed.)
-- Backtest scores every call two ways: any loss (stock lower) and versus the S&P 500 (stock lagged SPY),
-  next to three baselines: always HOLD, always SELL, and "sell drops" (sell after a fall, hold after a jump).
+- Backtest leads with a **risk scorecard**, because the agent is judged as a risk manager, not a P&L trader: of the
+  alerts followed by a fall of 15% or more (peak to trough), how many it sold or trimmed and what share of that
+  drawdown it avoided; its false alarms (sales of stocks that ended higher) and the upside given up; the
+  holding's average worst fall held vs with the call; and concentration, at 20, 60 and 120 trading days (about 1, 3 and 6 months). It counts only "clean" alerts,
+  after each model's training cutoff (`config.yaml` `backtest.knowledge_cutoffs`), because a model may remember
+  how an earlier alert turned out. A second table splits each model's results before / around / after its cutoff.
+- Then, as secondary views, every call is scored two ways: any loss (stock lower) and versus the S&P 500 (stock
+  lagged SPY), next to three baselines: always HOLD, always SELL, and "sell drops" (sell after a fall, hold after a jump).
 - Backtest: alert before 4pm ET = sold at that day's close, later = next day's open. "Value added" is dollars
   saved versus holding, at today's share counts. Jev gives probabilities, not written reasoning.
 
@@ -233,6 +240,35 @@ learning job. The monthly recap shows your trades and every plan on paper, with 
   Phoenix being off never affects a run (`config.yaml` `tracing`).
 - Set `SEC_CONTACT` in `.env` (e.g. `Your Name you@example.com`) so triage and the agent can read SEC filings.
 - Details: DESIGN.md section 11.
+
+## Tests
+
+```bash
+.venv/bin/pip install pytest hypothesis
+.venv/bin/python -m pytest tests/ -q      # about 300 tests, ~25 seconds; run tests/ only
+```
+
+Every test runs against a temporary database, email folder and model-call log (`tests/conftest.py`), so nothing
+touches your real data. `tests/test_invariants.py` uses [Hypothesis](https://hypothesis.readthedocs.io/) to check
+rules that must hold for any input, not just hand-picked cases: sizing gives whole shares and never sells more than an
+account holds, the broker gate only sends whole LIMIT DAY sells within the plan and the position (including a
+stateful test that plays random APPROVE / SEND / STOP sequences through the email approvals), the email parsers
+never crash, regime exposure is only 100/75/50%, and portfolio weights plus cash add up to 100%.
+
+## Research scripts
+
+`research/` holds one-off studies that informed the live settings; nothing there changes alerts, emails or
+config. Run them with `.venv/bin/python -m research.<name>`.
+
+| Script | Question it answers |
+|---|---|
+| `trend`, `trend_alt`, `trend_backtest` | trend and momentum rules from the papers, compared with the live momentum rule |
+| `signal_backtest` | do the two trend readings behind `trend_signals` hold on our own stocks? |
+| `vol_backtest` | which volatility estimate inverse-volatility sizing should use |
+| `memory_probe` | does a model remember prices after a past alert? (look-ahead check for backtests) |
+| `breadth_compare` | our own S&P 500 breadth vs the GitHub set |
+| `lead_regime` | can a risk-on / risk-off stance be rebuilt from public market data? (needs a private labels file) |
+| `dspy_neon` | set-up to tune the Neon agent's prompt with DSPy / GEPA against a risk score; no optimiser run yet, own venv ([README](research/dspy_neon/README.md)) |
 
 ## Local model notes
 

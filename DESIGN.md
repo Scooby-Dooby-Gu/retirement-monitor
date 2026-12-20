@@ -1,6 +1,11 @@
 # Retirement Monitor: Design Document
 
-*Last updated 2026-09-30.*
+*First written 2026-09-30; last updated 2026-12-19.*
+
+> Sections 1 to 10 describe the first build: Gemma only, alerts and recaps, no trading. Later additions are in
+> section 11 onward: a tool-using agent (Gemini 4 Neon by default, prompted as a risk manager), sizing, paper
+> tracking, the market regime tool, and a broker gate with email approvals that is off by default. Where the two
+> disagree, the later sections and `config.yaml` are current.
 
 ## 1. Purpose
 
@@ -14,10 +19,11 @@ This breaks down into four requirements:
 | Free stock data (delay is fine) | Yahoo Finance via `yfinance`, with Massive (formerly Polygon, free plan) and a local SQLite cache as backups |
 | Alert on big one-day moves caused by **company news**, not the economy or markets | Detector adjusts for the sector, then the **News Triage Agent** (Gemma) explains the move |
 | Monthly recap by email to both | **Recap Agent** (Gemma) writes a narrative over numbers calculated in code |
-| Use Gemma locally whenever possible | Every LLM call goes to `gemma4:12b-mlx` on Ollama. No cloud LLM is used. |
+| Use Gemma locally whenever possible | Triage, recaps and the weekly note run on `gemma4:12b-mlx` on Ollama. A paid model is used only for the tier-3 agent (§11). |
 
 **Non-goals:**
-- It never trades, holds broker credentials, or gives buy/sell advice.
+- It never trades on its own. The agent proposes SELL / TRIM / HOLD plans for the owners to approve; broker orders
+  are off by default (`broker.enabled: false`) and, when on, each needs the owners' typed or emailed confirmation.
 - It doesn't replace broker statements.
 
 ---
@@ -716,12 +722,17 @@ erDiagram
     RUNS ||--o{ ALERTS : "produces"
 ```
 
-## 11. Three tiers: code, Gemma, Opus (added 2026-12-11)
+## 11. Three tiers: code, Gemma, an agent (added 2026-12-11)
 
 > Update 2026-12-18: tier 3 now runs on Gemini 4 Neon (`agent.provider: gemini`) and reviews every emailed move
 > alert (`escalation.every_alert: true`, at most 10 a day); its brief carries the momentum rule's call and the
 > 50-day average. The Opus one-shot is off for live alerts (`live: false`), so the alert email shows the momentum
-> call only. Opus still writes the lessons. The text below describes the setup as first built.
+> call only. Written lessons are off (`learning.lessons: false`, 2026-12-18), so `past_calls` shows outcomes only.
+> Update 2026-12-19: the agent is prompted as a risk manager (`PROMPT_VERSION = "risk-1"`): protect against large,
+> lasting losses and concentration, not trade for profit; most alerts need no action. It has 11 tools:
+> `price_history`, `news`, `peer_news`, `sec_filings`, `portfolio_risk`, `past_calls`, `sizing`, `trend_signals`,
+> `market_regime`, `read_paper` and `submit_answer` (README has the table). The text below describes the setup as
+> first built, when tier 3 was Claude Opus.
 
 The monitor works in three tiers, each more capable and more expensive than the one before.
 
@@ -729,7 +740,7 @@ The monitor works in three tiers, each more capable and more expensive than the 
 |---|---|---|---|
 | 1 | Code | every 15 minutes, weekly | prices, detector, risk numbers (`analytics.py`), fixed limits, escalation rules (`escalate.py`) |
 | 2 | Gemma (local) | every alert, every weekly review | news summary, event tags (`earnings_miss`, `guidance_cut`, `downgrade`, ...), "does the news explain the move?", weekly risk note (`review.py`) |
-| 3 | Claude Opus 5.5 | only when escalated | investigates with tools, gives SELL / TRIM / HOLD with a plan for the owners to approve (`agent.py`) |
+| 3 | Gemini 4 Neon (first built on Claude Opus 5.5; any tool-calling model) | every emailed alert (first: only when escalated) | investigates with tools, gives SELL / TRIM / HOLD with a plan for the owners to approve (`agent.py`) |
 
 ### 11.1 Escalation (tier 2 → 3)
 
@@ -928,3 +939,28 @@ index adds and drops from S&P's announcements (or Wikipedia's change table) and 
 renames. Backtests pass a cutoff, which hides rows from that date on and
 skips downloads. Rebuilt rules match a public trader's published calls on 79-82% of days; in 2008-2026 SPY
 backtests they cut the worst drawdown to about -27% to -34% (buy-and-hold -51%) at a cost of 1-5 points a year.
+
+## Backtest risk scorecard (`retire/backtest.py`, added 2026-12-19)
+
+Since the agent is a risk manager, `retire backtest` leads with a risk scorecard rather than hit rate or dollars.
+For each model at 20, 60 and 120 trading days (`backtest.horizons` from the primary horizon on):
+
+- **Big drops protected:** of the alerts followed by a fall of 15% or more (peak to trough, `BIG_DROP_PCT`), the
+  share where it sold or trimmed, and the share of that drawdown in dollars it avoided.
+- **False alarms:** sales of stocks that ended higher, and the upside given up.
+- **Max drawdown:** the holding's average worst fall, held vs with the call; the 10 worst alerts' loss, held vs with
+  the call; and the average change in the largest-holding and sector weight from its sales. Baselines (always
+  HOLD, always SELL, sell drops) are scored the same way.
+
+Only clean alerts count: those after the model's training cutoff plus `grey_months` (`backtest.knowledge_cutoffs`),
+since a model may remember how an earlier alert turned out (a probe, `research/memory_probe.py`, showed Neon recalls
+past prices). A second table splits each model's hit rate and dollars before / grey / after its cutoff. The hit
+rate and value-added tables that used to lead follow as secondary views.
+
+## Tests
+
+About 300 pytest tests in `tests/` (run `pytest tests/` only). `conftest.py` points every test at a temporary
+database, email folder and model-call log. `tests/test_invariants.py` adds property-based tests with Hypothesis
+for sizing, the broker gate, email approvals, the market regime and portfolio math, including a stateful machine
+that plays random APPROVE / SEND / STOP / duplicate / clock / position-change sequences against a fake broker and
+checks the safety rules after every step. They found three sizing bugs, fixed on 2026-12-19.
