@@ -1,6 +1,6 @@
 """A per-alert risk score in [0, 1], with feedback in words, for the optimiser; and the set-level risk scorecard.
 
-The agent is a risk manager (Simon, 2026-12-19), so the score is about losses avoided and protection that cost
+The agent is a risk manager (owner, 2026-12-19), so the score is about losses avoided and protection that cost
 too much, not about returns or hit rate. On one alert, over the next 20 trading days:
 
   big drop (while held, the stock fell BIG_DROP_PCT or more below the alert price):

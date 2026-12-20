@@ -1,6 +1,6 @@
 """GEPA adapter for the Neon agent: the component it evolves is the agent's system prompt (agent.base_prompt).
 
-The research brief that agent.system_prompt appends stays as it is: its cited sources are Simon's rule
+The research brief that agent.system_prompt appends stays as it is: its cited sources are the owner's rule
 (memory: every claim given to a model cites a paper or our backtest), so the optimiser never edits it. The tools,
 the answer schema, the sizing code and the loop are the live ones (agent.investigate), run on past alerts with the
 same look-ahead guards as `retire agent-backtest` (prices cut at the alert date, only the news known then).

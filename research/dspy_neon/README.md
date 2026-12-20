@@ -6,10 +6,10 @@ person to read and, if it holds up, to adopt as a new prompt version by hand.
 
 ## Criteria (agreed 2026-12-19, revisit later)
 
-Simon kept these as they are "for now" on 2026-12-19. Revisit them before the first paid run, and again at the
+The owner kept these as they are "for now" on 2026-12-19. Revisit them before the first paid run, and again at the
 review point below. The code is in `metric.py` (weights) and `cases.py` (cutoff and splits).
 
-**What the score is for.** The agent is a risk manager, not a trader (Simon, 2026-12-19). The score rewards
+**What the score is for.** The agent is a risk manager, not a trader (owner, 2026-12-19). The score rewards
 avoiding large losses and penalises unnecessary selling. It never rewards return or hit rate.
 
 **The score for one alert** (0 to 1, over the next 20 trading days):
