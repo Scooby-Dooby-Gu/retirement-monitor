@@ -160,6 +160,9 @@ def _migrate(conn) -> None:
         conn.execute("ALTER TABLE decisions ADD COLUMN p_lag_market REAL")
     if "sell_fraction" not in cols:   # share of the position a SELL/TRIM plan sells (agent), for the backtest
         conn.execute("ALTER TABLE decisions ADD COLUMN sell_fraction REAL")
+    if "lesson_set" not in cols:      # gated lessons (lessons.py), 2026-12-20: the set version and the ids shown
+        conn.execute("ALTER TABLE decisions ADD COLUMN lesson_set TEXT")
+        conn.execute("ALTER TABLE decisions ADD COLUMN lessons_shown TEXT")
     if "kind" not in {r[1] for r in conn.execute("PRAGMA table_info(trades)")}:   # paper trades, 2026-12-18
         conn.execute("ALTER TABLE trades ADD COLUMN kind TEXT NOT NULL DEFAULT 'real'")
 
@@ -282,7 +285,7 @@ def save_decision(conn, d: dict) -> bool:
       they were about the previous answer.
     """
     cols = ["alert_id", "model", "model_id", "decision", "p_sell", "p_lag_market", "reasoning", "mode", "prompt", "raw",
-            "error", "seconds", "created_at", "sell_fraction"]
+            "error", "seconds", "created_at", "sell_fraction", "lesson_set", "lessons_shown"]
     d = d | {"created_at": now_iso()}
     old = conn.execute("SELECT id, mode, decision FROM decisions WHERE alert_id = ? AND model = ?",
                        (d["alert_id"], d["model"])).fetchone()

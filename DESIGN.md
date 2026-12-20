@@ -787,6 +787,22 @@ stock return from the alert day's close, S&P 500 alongside, right/wrong). Once a
 `opus_agent`) has its 20-day score, Opus writes a one- or two-sentence lesson at effort `low` (`lessons`).
 The agent reads them through `past_calls`. `retire learn --show` prints hit rates and lessons.
 
+> Update 2026-12-20: those one-line notes are now `learning.notes` (off) and are never shown to the agent.
+> Lessons reach it only through the **gated monthly round** (`retire/lessons.py`,
+> `research/dspy_neon/lesson_round.py`; design doc "Self-improving lessons loop", 2026-12-18). Opus reads the
+> graded post-cutoff dev alerts (anonymised, grouped by code-made tags: move, catalyst, sector, trend vs the
+> 50-day average, S&P 500 vs its 200-day average, the momentum call) and proposes at most 3 tagged lessons, each
+> citing at least 8 matching dev alerts. Each is screened on its dev matches, then checked once on its test
+> matches. It goes live only if, scored with the risk metric (`research/dspy_neon/metric.py`): at least 15 dev and
+> 10 test matches; its gain over the brief without it beats the noise floor (2 x the sd of Neon's per-alert score
+> difference between two runs of the same brief / sqrt(n)); it is at least as good as the momentum rule; it stays
+> ahead without its best alert; it sells at least as many big drops; and it moves the SELL rate by under 25 points.
+> At most 8 live, 3 shown per alert (tags matched in code, largest margin first), in the alert brief after the
+> context lines. Each agent decision records `lesson_set` (L0, L1, ...) and `lessons_shown`. A live lesson that
+> fails its re-check on newer alerts twice is retired. Status changes: `states.LessonStatus`. The round runs on
+> the first Saturday of the month when `learning.rounds.enabled` (off), under a `budget_usd` cap ($10), and emails
+> what was proposed, passed, failed and retired. Lessons are shown only when `learning.lessons` is on (off).
+
 ### 11.4 Weekly review (`review.py`)
 
 Friday after `weekly_review.time` (or the first tick after it that week): code computes this week's and last

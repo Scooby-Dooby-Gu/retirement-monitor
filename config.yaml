@@ -173,10 +173,15 @@ regime:
   floor: 0.5                      # never below half (the alert rule covers company news)
   buyback_days: 180               # stop watching a SELL after this many days
 
-learning:                         # score every call at 5 and 20 trading days; Opus writes short lessons
+learning:                         # score every call at 5 and 20 trading days
   enabled: true
   time: "16:45"
-  lessons: false                  # 2026-12-18: untested lessons removed; no new ones written or shown to the agent
+  lessons: false                  # show gated lessons (retire/lessons.py) in the alert brief; off until a round promotes some
+  notes: false                    # 2026-12-18: the old one-line notes on each call; untested, never shown to the agent
+  rounds:                         # the gated monthly lessons round (research/dspy_neon/lesson_round.py); spends money
+    enabled: false                # first Saturday of the month; ask the owner before turning on
+    time: "09:00"
+    budget_usd: 10.0              # cap for the whole round (Neon batch runs + one Opus call)
 
 # USD per million tokens, from Anthropic's pricing page (checked 2026-12-11). Used by the model-call log (llmlog.py).
 anthropic_pricing:

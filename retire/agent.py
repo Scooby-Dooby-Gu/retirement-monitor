@@ -19,7 +19,7 @@ from typing import Literal
 import pandas as pd
 from pydantic import BaseModel, Field, ValidationError
 
-from . import analytics, breadth, briefing, db, decide, escalate, fmt, learn, llmlog, news, news_prior, owners, papers, peers, playbook, providers, signals, sizing, tracing
+from . import analytics, breadth, briefing, db, decide, escalate, fmt, lessons, llmlog, news, news_prior, owners, papers, peers, playbook, providers, signals, sizing, tracing
 from .config import Settings, env
 from .momentum import momentum_call
 from .portfolio import combined_holdings
@@ -358,15 +358,15 @@ class Toolbox:
                               **{f"stock_after_{h}d_pct": fmt.rounded(sc[h]["stock_pct"]) for h in sc},
                               **{f"right_after_{h}d": bool(sc[h]["correct"]) for h in sc},
                               "reasoning": (r["reasoning"] or "")[:300] if r["model"] != "jev" else None})
-            lessons = [{"ticker": x["ticker"], "written": x["created_at"][:10], "lesson": x["text"]}
-                       for x in db.recent_lessons(conn, None if t == "ALL" else t, 8)
-                       if not self.cutoff or x["created_at"][:10] < self.cutoff] if learn.lessons_on(self.s) else []
         me = label(self.s)
         mine = ("opus", "opus_agent") if me == "opus_agent" else (me,)
         scored = [c for c in calls if c["model"] in mine and "right_after_20d" in c]
         hit = (sum(c["right_after_20d"] for c in scored) / len(scored)) if scored else None
         return {"your_hit_rate_20d": fmt.rounded(hit, 2) if hit is not None else "no scored calls yet",
-                "scored_calls": len(scored), "calls": calls, "lessons": lessons}
+                # "lessons" stays empty: the old untested notes are never shown (2026-12-18). Gated lessons reach
+                # the agent in the alert brief instead (lessons.py). Kept so the tool's output and description,
+                # part of prompt risk-1, are unchanged.
+                "scored_calls": len(scored), "calls": calls, "lessons": []}
 
     def trend_signals(self, ticker: str) -> dict:
         t = self._symbol(ticker)
@@ -449,12 +449,15 @@ def momentum_line(c: dict) -> str:
             f"{fmt.signed((c['price'] / c['ma50'] - 1) * 100, suffix='%')} versus it.\n")
 
 
-def alert_brief(c: dict, reasons: list[str], prior_line: str | None = None, context: str | None = None) -> str:
+def alert_brief(c: dict, reasons: list[str], prior_line: str | None = None, context: str | None = None,
+                lessons_block: str | None = None) -> str:
     """The alert, built from decide.build_context (same facts the one-shot models see), plus the momentum call.
 
     `prior_line` is the news vs no-news base rate from news_prior.brief_line (a weak prior computed in code).
     `context` is briefing.context_lines: risk flags, regime, cash and sector, other alerts, this stock's recent
     history with us, the lead trader, next earnings. Without it, only the risk flags are shown.
+    `lessons_block` is lessons.brief_block: gated lessons whose tags match this alert (none unless config
+    learning.lessons is on and the monthly round has promoted some).
     """
     head = context or briefing.risk_flags(reasons)
     return ("MOVE ALERT\n" + decide.render_prompt(c)
@@ -462,6 +465,7 @@ def alert_brief(c: dict, reasons: list[str], prior_line: str | None = None, cont
             + momentum_line(c)
             + (f"\n{prior_line}\n" if prior_line else "")
             + f"\nContext (computed in code):\n{head}\n"
+            + (f"\n{lessons_block}\n" if lessons_block else "")
             + "\nLook into it, then call submit_answer: SELL, TRIM or HOLD, with a plan.")
 
 
@@ -777,8 +781,9 @@ def review_alert(settings: Settings, alert, closes: pd.DataFrame, reasons: list[
                   prices={alert["ticker"]: ctx["price"]})
     run_ref = f"agent:{alert['id']}-{int(time.time())}"
     prior = news_prior.prior(alert["raw_pct"], news_prior._triage_llm(alert["triage"]))
+    block, lesson_set, shown = lessons.for_alert(settings, ctx, closes)
     brief = alert_brief(ctx, reasons, news_prior.brief_line(prior),
-                        briefing.context_lines(settings, ctx, closes, reasons, live=mode == "live"))
+                        briefing.context_lines(settings, ctx, closes, reasons, live=mode == "live"), block)
     out = investigate(settings, brief, box, run_ref=run_ref, alert_id=alert["id"], client=client)
     a, plan = out["answer"], _plan(settings, out, box, reasons)
     with db.connect() as conn:
@@ -788,7 +793,8 @@ def review_alert(settings: Settings, alert, closes: pd.DataFrame, reasons: list[
                                     "decision": a.decision, "p_sell": a.p_lower,
                                     "sell_fraction": sell_fraction(a, alert["ticker"], box),
                                     "reasoning": a.reasoning, "mode": mode, "prompt": "[agent]\n" + brief,
-                                    "raw": json.dumps(plan), "seconds": out["seconds"]})
+                                    "raw": json.dumps(plan), "seconds": out["seconds"],
+                                    "lesson_set": lesson_set, "lessons_shown": json.dumps(shown)})
             if "news_prior" not in db.decisions_for(conn, alert["id"]):
                 news_prior.record(conn, alert["id"], alert["raw_pct"], alert["triage"], mode=mode)
     if mode == "live":

@@ -98,6 +98,28 @@ def _weekly_due(settings: Settings, now: datetime) -> list[str]:
     return []
 
 
+def _lessons_cfg(settings: Settings) -> dict:
+    d = {"enabled": False, "time": "09:00"}
+    return d | ((settings.raw.get("learning") or {}).get("rounds") or {})
+
+
+def _lessons_due(settings: Settings, now: datetime) -> list[str]:
+    """The lessons round: from the first Saturday of the month at learning.rounds.time, until the month ends.
+    Off unless learning.rounds.enabled (it spends money: about $5 to $8 a round, capped by budget_usd)."""
+    cfg = _lessons_cfg(settings)
+    if not cfg["enabled"]:
+        return []
+    first_sat = 1 + (5 - now.replace(day=1).weekday()) % 7
+    if now.day > first_sat or (now.day == first_sat and now.time() >= time.fromisoformat(cfg["time"])):
+        return [now.strftime("%Y-%m")]
+    return []
+
+
+def _run_lessons(settings: Settings, now: datetime) -> dict:
+    from research.dspy_neon import lesson_round
+    return lesson_round.monthly(settings)
+
+
 def _recap_slot(now: datetime) -> str:
     y, m = jobs.previous_month(now.date())
     return f"{y}-{m:02d}"
@@ -141,6 +163,7 @@ JOBS: list[Job] = [
                                 lambda s: _breadth_cfg(s)["build_time"]), lambda s, now: _run_breadth(s, now)),
     Job("weekly", _weekly_due, lambda s, now: jobs.run_weekly(s)),
     Job("recap", _recap_due, _run_recap),
+    Job("lessons", _lessons_due, _run_lessons),
 ]
 
 

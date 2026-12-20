@@ -88,8 +88,10 @@ def lint(candidate: str, seed: str, tickers: list[str]) -> str | None:
     return None
 
 
-def run_case(settings: Settings, case: cases_mod.Case, closes: pd.DataFrame, client=None, tag: str = "") -> Outcome:
-    """The live agent on one past alert, as agent.review_alert does in backfill mode, minus every database write."""
+def run_case(settings: Settings, case: cases_mod.Case, closes: pd.DataFrame, client=None, tag: str = "",
+             lessons_block: str | None = None, ref: str = "gepa") -> Outcome:
+    """The live agent on one past alert, as agent.review_alert does in backfill mode, minus every database write.
+    `lessons_block` (lessons.brief_block) is added to the brief where a live alert shows its matching lessons."""
     a = case.alert
     ctx = decide.build_context(settings, a, closes)
     tri = json.loads(a["triage"]) if a["triage"] else {}
@@ -98,8 +100,8 @@ def run_case(settings: Settings, case: cases_mod.Case, closes: pd.DataFrame, cli
     reasons = [briefing.EVERY_ALERT]
     prior = news_prior.prior(a["raw_pct"], news_prior._triage_llm(a["triage"]))
     brief = agent.alert_brief(ctx, reasons, news_prior.brief_line(prior),
-                              briefing.context_lines(settings, ctx, closes, reasons, live=False))
-    out = agent.investigate(settings, brief, box, run_ref=f"gepa{tag}:{a['id']}-{int(time.time())}",
+                              briefing.context_lines(settings, ctx, closes, reasons, live=False), lessons_block)
+    out = agent.investigate(settings, brief, box, run_ref=f"{ref}{tag}:{a['id']}-{int(time.time())}",
                             alert_id=a["id"], client=client)
     ans = out["answer"]
     return Outcome(alert_id=a["id"], decision=ans.decision, sell_fraction=agent.sell_fraction(ans, a["ticker"], box),

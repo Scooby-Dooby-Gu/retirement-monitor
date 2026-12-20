@@ -255,6 +255,8 @@ def test_escalate_alert_emails_plan(tmpdb):
 
 def test_scores_and_lessons(tmpdb):
     s, closes = _settings(), _closes()
+    assert learn.write_lessons(s) == 0                       # notes are off unless config learning.notes
+    s.raw["learning"] = {"notes": True}
     d = closes.index[200].strftime("%Y-%m-%d")
     with db.connect() as conn:
         aid = db.save_alert(conn, d, "AAA", -9, -8, -5, True, None)
@@ -278,7 +280,7 @@ def test_scores_and_lessons(tmpdb):
     assert usage.totals()["by_purpose"]["lesson"]["calls"] == 1
     box = agent.Toolbox(s, closes)
     pc = box.past_calls("AAA")
-    assert pc["lessons"][0]["lesson"].startswith("Guidance") and "right_after_20d" in pc["calls"][0]
+    assert pc["lessons"] == [] and "right_after_20d" in pc["calls"][0]   # notes are never shown to the agent
 
 
 # ---------------------------------------------------------------- weekly review

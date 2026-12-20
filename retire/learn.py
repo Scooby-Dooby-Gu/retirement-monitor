@@ -1,11 +1,12 @@
-"""Learning loop: score every SELL/HOLD call at 5 and 20 trading days, and have Opus write short lessons.
+"""Learning loop: score every SELL/HOLD call at 5 and 20 trading days (and, if config learning.notes, have Opus
+write short notes on them: raw material only, never shown to the agent; see lessons.py for the gated lessons).
 
 Scoring is code: the stock's return from the alert day's close to the close 5 or 20 trading days later.
 SELL is right if the stock was lower, HOLD if it wasn't. The S&P 500's return is kept alongside.
 
-Once an Opus call (one-shot `opus` or the `opus_agent` investigation) has its 20-day result, Opus writes a one-
-or two-sentence lesson about it (cheap: low effort, a few hundred tokens). The agent reads these through its
-`past_calls` tool next time. Lessons are logged in the usage table as purpose `lesson`.
+With notes on, once an Opus call (one-shot `opus` or the `opus_agent` investigation) has its 20-day result, Opus
+writes a one- or two-sentence note about it (low effort, a few hundred tokens), logged as purpose `lesson`. The
+agent's `past_calls` tool no longer shows them: they were untested (removed 2026-12-18).
 """
 from __future__ import annotations
 
@@ -79,9 +80,9 @@ def _lesson_prompt(r, scores) -> str:
 
 
 def lessons_on(settings: Settings) -> bool:
-    """config learning.lessons: false stops writing lessons and stops showing them to the agent (2026-12-18:
-    the untested lessons were removed; lessons come back only once a gated loop tests them)."""
-    return bool((settings.raw.get("learning") or {}).get("lessons", True))
+    """config learning.notes: write the one-line notes on each scored Opus call (off since 2026-12-18). They are
+    never shown to the agent: lessons reach it only through the gated monthly round (lessons.py)."""
+    return bool((settings.raw.get("learning") or {}).get("notes", False))
 
 
 def write_lessons(settings: Settings, client=None, limit: int = 10) -> int:

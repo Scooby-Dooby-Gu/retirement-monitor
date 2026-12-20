@@ -22,6 +22,11 @@ Stored state machines (a status column; db.py checks each change against TRANSIT
       new ─▶ emailed                        sent in a watcher email
       new ─▶ held_back                      judged chatter; in suppressed.jsonl and the evening digest
 
+  lesson_rules.status (a gated lesson for the Neon agent; lessons.py, research/dspy_neon/lesson_round.py)
+      candidate ─▶ live | rejected | waiting    passed the gate | failed it | too few matching cases
+      waiting ─▶ live | rejected | waiting      re-tried in a later round once more cases match
+      live ─▶ live | retired                    re-checked each round; two fails, or pushed out of a full set
+
 Derived state machines (no status column; the rule lives in the code named):
 
   decisions row per (alert, model), db.save_decision
@@ -80,7 +85,18 @@ class LeadPost(IntEnum):
     HELD_BACK = 2
 
 
+class LessonStatus(str, Enum):
+    CANDIDATE = "candidate"
+    WAITING = "waiting"
+    LIVE = "live"
+    REJECTED = "rejected"
+    RETIRED = "retired"
+
+
 TRANSITIONS: dict[type, dict] = {
+    LessonStatus: {LessonStatus.CANDIDATE: {LessonStatus.LIVE, LessonStatus.REJECTED, LessonStatus.WAITING},
+                   LessonStatus.WAITING: {LessonStatus.LIVE, LessonStatus.REJECTED, LessonStatus.WAITING},
+                   LessonStatus.LIVE: {LessonStatus.LIVE, LessonStatus.RETIRED}},
     EmailStatus: {EmailStatus.PENDING: {EmailStatus.PENDING, EmailStatus.SENT, EmailStatus.GAVE_UP}},
     PlanStatus: {PlanStatus.PENDING: {PlanStatus.APPROVED, PlanStatus.REJECTED},
                  PlanStatus.APPROVED: {PlanStatus.APPROVED, PlanStatus.REJECTED},

@@ -99,3 +99,32 @@ Run as `.venv-dspy/bin/python -m research.dspy_neon <command>` (the free ones al
 - A candidate that names a holding, a date, or grows past 1.3x the original is scored 0 without being run.
 - Agent runs go through the Batch API (half price) under a dollar cap; nothing is written to the alert tables.
 - The metric's weights (metric.py) are a choice: check `baselines` before trusting a gain.
+
+## Gated lessons (`lesson_round.py`, added 2026-12-20)
+
+The monthly round from the design doc "Self-improving lessons loop for the Neon agent" (2026-12-18), on these
+cases and this metric. Lessons are stored in the live database (`retire/lessons.py`, table `lesson_rules`) and
+reach the agent only after passing the gate, and only when config `learning.lessons` is on.
+
+| step | what | cost |
+|---|---|---|
+| baseline | the live brief (no lessons) once on every case, stored in `data/lessons/runs.jsonl` by prompt version | 89 runs, ~$3.6, once |
+| noise | the same brief a second time on up to 60 cases; floor = 2 x sd(per-case score difference) / sqrt(n) | 60 runs, ~$2.4, once |
+| re-check | each live lesson on matching test cases newer than its confirmation; two fails in a row retire it | ~10 runs per live lesson |
+| reflect | one Opus call (effort medium) on the **dev** cases only, anonymised and grouped by tag; at most 3 lessons, each with tags and 8+ matching dev cases cited | ~$0.6 |
+| screen | each candidate on its matching dev cases: gain above 0, SELL-rate shift under 25 points | up to ~$3 |
+| confirm | survivors once on their matching test cases (logged in `test_uses.jsonl`), full gate below | up to ~$2 |
+
+**The gate** (test cases): at least 15 dev and 10 test matches (else `waiting`); gain over the brief without the
+lesson above the noise floor; mean score at least the momentum rule's; still ahead without its best case; big
+drops sold not fewer; SELL rate moved less than 25 points. A pass goes live with its `market` tag pinned to the
+trend it was tested in. At most 8 live; a better lesson replaces the one with the smallest margin.
+
+Tags (code-made, `lessons.tags_for`): move, catalyst (triage), sector (benchmark ETF), trend (vs 50-day average),
+market (S&P 500 vs its 200-day average), momentum (the rule's call). On 2026-12-20 every post-cutoff case is in
+an S&P uptrend, so the market tag does not yet separate anything, and with 52 dev / 37 test cases only broad tags
+(move, trend, momentum, IGV, earnings) can reach the minimums.
+
+Commands: `lessons-show`, `lessons-estimate` (free); `lessons-setup --budget 8 --yes` (baseline and noise only);
+`lessons-round --budget 10 --yes`. The scheduled job runs `lesson_round.monthly` when `learning.rounds.enabled`.
+The first full round (setup included) is estimated at up to ~$12, so run `lessons-setup` first, then a round.

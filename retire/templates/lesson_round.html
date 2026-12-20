@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% macro rows(items, label) %}
+{% if items %}
+<tr><td style="padding:12px 24px 4px 24px;font-size:15px;font-weight:650;">{{ label }} ({{ items|length }})</td></tr>
+<tr><td style="padding:0 24px 8px 24px;font-size:13px;line-height:1.5;">
+{% for x in items %}<p style="margin:6px 0;"><b>#{{ x.id }}</b> {{ x.text }}{% if x.why %}<br><span style="color:#6b6760;">{{ x.why }}</span>{% endif %}{% if x.margin is defined and x.margin is not none %}<br><span style="color:#1a7f37;">margin over the noise floor {{ '%+.3f' % x.margin }} on {{ x.n_test }} test alerts</span>{% endif %}</p>{% endfor %}
+</td></tr>
+{% endif %}
+{% endmacro %}
+{% block kicker %}Neon lessons · monthly round · {{ r.round }}{% endblock %}
+{% block title %}{{ r.proposed|length }} proposed, {{ r.promoted|length }} passed{% if r.retired %}, {{ r.retired|length }} retired{% endif %}{% endblock %}
+{% block body %}
+<tr><td style="padding:12px 24px 4px 24px;font-size:14px;line-height:1.55;">
+Opus read the graded development alerts and proposed up to three lessons. Each was screened on matching
+development alerts, then checked once on held-back alerts it never saw. A lesson passes only if it beats the
+current brief by more than Neon's own run-to-run noise, does at least as well as the momentum rule, stays ahead
+without its single best case, protects as many big drops, and moves the SELL rate by less than 25 points.
+Most should fail; that is the gate working.
+{% if r.stopped %}<br><b style="color:#cf222e;">Stopped early: {{ r.stopped }}</b>{% endif %}
+</td></tr>
+{{ rows(r.promoted, "Passed, now live") }}
+{{ rows(r.rejected, "Failed the gate") }}
+{{ rows(r.waiting, "Waiting for more matching alerts") }}
+{{ rows(r.retired, "Retired") }}
+{% if r.refused %}
+<tr><td style="padding:12px 24px 4px 24px;font-size:15px;font-weight:650;">Refused before testing ({{ r.refused|length }})</td></tr>
+<tr><td style="padding:0 24px 8px 24px;font-size:13px;line-height:1.5;color:#6b6760;">{% for x in r.refused %}<p style="margin:4px 0;">{{ x }}</p>{% endfor %}</td></tr>
+{% endif %}
+{% if r.rechecked %}
+<tr><td style="padding:12px 24px 4px 24px;font-size:13px;line-height:1.5;">Re-checked live lessons on newer alerts:
+{% for x in r.rechecked %}#{{ x.id }} {{ 'held up' if x.ok else 'did not hold up' }} ({{ x.n }} alerts){{ ', ' if not loop.last }}{% endfor %}.</td></tr>
+{% endif %}
+<tr><td style="padding:12px 24px 8px 24px;font-size:12px;line-height:1.5;color:#8a857c;">
+Alerts after Neon's training cutoff: {{ r.cases.dev.n }} development, {{ r.cases.test.n }} held back.
+Noise: {{ r.noise.pairs }} alerts run twice{% if r.noise.floor_at_10 is not none %}; a lesson must gain more than {{ '%.3f' % r.noise.floor_at_10 }} on 10 alerts, {{ '%.3f' % r.noise.floor_at_20 }} on 20{% else %}; not enough yet to measure, so no lesson can pass{% endif %}.
+Lesson set now {{ r.lesson_set }}{% if not lessons_on %} (not shown to Neon: config learning.lessons is off){% endif %}.
+Spent ${{ '%.2f' % r.spent_usd }} of the ${{ '%.2f' % r.budget_usd }} cap.
+</td></tr>
+{% endblock %}

@@ -156,7 +156,7 @@ Tools the agent can call (it chooses which, up to 10 turns):
 | `peer_news` | the closest peers' moves today, any earnings just reported (EPS and revenue vs estimates) and their headlines; peers from `config.yaml` `peers`, then Finnhub |
 | `sec_filings` | SEC 8-K/6-K filings, with what each item means |
 | `portfolio_risk` | weights, volatility, beta, VaR, share of risk, drawdown, sector weights |
-| `past_calls` | earlier calls by the agent and the one-shot models, and their 5/20-day outcomes (written lessons are off: `learning.lessons: false`) |
+| `past_calls` | earlier calls by the agent and the one-shot models, and their 5/20-day outcomes (the old untested notes are never shown; gated lessons, when on, arrive in the alert brief: `retire/lessons.py`) |
 | `sizing` | shares to sell per method: cap_to_limit, sector_cap, risk_budget, inverse_volatility (also `_fast`, `_downside`), var_limit, vol_spike, tolerance_band, scale_out_25/33/50, exit |
 | `trend_signals` | trend strength (Lemperiere et al. 2014) and a turning-point flag (Wood et al. 2021): readings, not rules |
 | `market_regime` | whole-market S&P 500 context: a risk-on/risk-off composite (high-low index, credit spread momentum, VIX term structure), breadth participation, a capitulation signal and the owners' trend-following rule; with `lookback_days`, the daily history |
