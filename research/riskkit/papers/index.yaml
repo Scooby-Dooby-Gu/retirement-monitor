@@ -1,0 +1,15 @@
+# One entry per paper a strategy uses. `key` must match the strategy's PaperRef.key (a test checks this).
+# PDFs are NOT committed (copyright). Keep local copies as papers/<key>.pdf; they're git-ignored.
+# rank fields are filled from the research threads: recency, evidence strength, and citations.
+- key: moreira_muir_2017
+  title: Volatility-Managed Portfolios
+  url: https://doi.org/10.1111/jofi.12513
+  topic: volatility
+  rank: {recency: null, evidence: null, citations: null}
+  replications: []        # later papers that test or dispute it, with one line each
+- key: grossman_zhou_1993
+  title: Optimal Investment Strategies for Controlling Drawdowns
+  url: https://doi.org/10.1111/j.1467-9965.1993.tb00044.x
+  topic: drawdown
+  rank: {recency: null, evidence: null, citations: null}
+  replications: []

@@ -16,3 +16,6 @@ launchd/
 # the lead-trader watcher's config, posts and book stay on this Mac (data/lead/, .env)
 *.jsonl
 .venv-dspy/
+
+# riskkit: paper PDFs stay local (copyright); papers/index.yaml links them instead
+research/riskkit/papers/*.pdf
