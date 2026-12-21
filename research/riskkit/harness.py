@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 
 from .base import Strategy
-from .metrics import TD_YEAR, summarize
+from .metrics import TD_YEAR, deflated_sharpe, summarize
 
 
 @dataclass
@@ -94,6 +94,11 @@ def run(strategy: Strategy | None, prices: pd.DataFrame, start: str | None = Non
 
 
 def compare(strategies: list[Strategy], prices: pd.DataFrame, **kw) -> pd.DataFrame:
-    """Buy-and-hold plus each strategy, one row each."""
+    """Buy-and-hold plus each strategy, one row each. `dsr` is the deflated Sharpe ratio, counting every
+    strategy in this run as a trial: the chance the Sharpe is really above zero, not luck from trying many."""
     rows = [run(None, prices, **kw)] + [run(s, prices, **kw) for s in strategies]
+    daily = [r.nav.pct_change().dropna() for r in rows]
+    trials = [float(d.mean() / d.std()) for d in daily if d.std() > 0]
+    for r, d in zip(rows, daily):
+        r.stats["dsr"] = deflated_sharpe(d, trials)["dsr"] if d.std() > 0 else float("nan")
     return pd.DataFrame({r.name: r.stats for r in rows}).T.round(3)

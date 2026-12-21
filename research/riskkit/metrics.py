@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from statistics import NormalDist
 
 import numpy as np
 import pandas as pd
@@ -56,3 +57,24 @@ def sharpe_of(returns: np.ndarray) -> float:
 def max_dd_of(returns: np.ndarray) -> float:
     nav = np.cumprod(1 + returns)
     return float((nav / np.maximum.accumulate(nav) - 1).min())
+
+
+def deflated_sharpe(returns: pd.Series, trial_sharpes: list[float]) -> dict:
+    """Bailey & Lopez de Prado (2014): the probability that the true Sharpe ratio is above zero after allowing
+    for how many variants were tried (trial_sharpes: the daily, non-annualized Sharpe of every variant tested,
+    this one included) and for skew and fat tails. Below about 0.95, the best variant may just be luck."""
+    r = pd.Series(returns).dropna()
+    T = len(r)
+    sr = r.mean() / r.std()
+    skew = float(((r - r.mean()) ** 3).mean() / r.std(ddof=0) ** 3)
+    kurt = float(((r - r.mean()) ** 4).mean() / r.std(ddof=0) ** 4)
+    N = max(len(trial_sharpes), 1)
+    nd, gamma = NormalDist(), 0.5772156649
+    if N > 1:
+        v = float(np.var(trial_sharpes, ddof=1))
+        sr0 = math.sqrt(v) * ((1 - gamma) * nd.inv_cdf(1 - 1 / N) + gamma * nd.inv_cdf(1 - 1 / (N * math.e)))
+    else:
+        sr0 = 0.0
+    denom = math.sqrt(max(1 - skew * sr + (kurt - 1) / 4 * sr ** 2, 1e-12))
+    return {"dsr": nd.cdf((sr - sr0) * math.sqrt(T - 1) / denom), "sharpe_daily": float(sr),
+            "benchmark_sharpe_daily": sr0, "trials": N}

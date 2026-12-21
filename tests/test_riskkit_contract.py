@@ -14,7 +14,7 @@ INDEX = {p["key"] for p in yaml.safe_load((Path(__file__).parents[1] / "research
 
 @pytest.fixture(scope="module")
 def prices():
-    return data.synthetic(n_days=600, seed=1, crash_at=400)
+    return data.synthetic(n_days=1400, seed=1, crash_at=1150)
 
 
 @pytest.mark.parametrize("name", STRATS)
@@ -28,7 +28,7 @@ def test_has_paper_listed_in_index(name):
 def test_no_lookahead(name, prices):
     """Scrambling every price after day t must not change the answer at t."""
     s = STRATS[name]()
-    t = 450
+    t = 1250
     hist = prices.iloc[: t + 1]
     nav = pd.Series(np.linspace(1, 0.9, t + 1), index=hist.index)
     before = s.exposure(hist, nav)

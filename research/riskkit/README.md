@@ -13,12 +13,16 @@ research/riskkit/
   base.py              Strategy interface + PaperRef (where each tool comes from)
   registry.py          @register; the CLI and contract tests find every strategy automatically
   harness.py           the one backtest loop (equal base weights, rebalance, costs, cash rate)
-  metrics.py           CAGR, vol, Sharpe, worst drawdown, Calmar, CVaR, turnover, block bootstrap
+  metrics.py           CAGR, vol, Sharpe, worst drawdown, Calmar, CVaR, turnover, block bootstrap,
+                       deflated Sharpe (Bailey & Lopez de Prado 2014: is the best of N variants luck?)
   data.py              load_retire_db (ohlc + prices tables), load_csv, synthetic test prices
   cli.py               python -m research.riskkit list | run
   strategies/
     vol_target.py        Moreira & Muir (2017), Volatility-Managed Portfolios
     drawdown_control.py  Grossman & Zhou (1993), Controlling Drawdowns
+    trend_ensemble.py    Hurst, Ooi & Pedersen (2017), 1/3/12-month trend blend, per stock
+    turbulence.py        Kritzman & Li (2010), Mahalanobis turbulence as a stress flag
+    absorption.py        Kritzman, Li, Page & Rigobon (2011), absorption ratio spikes
 papers/
   index.yaml           every paper used: link, topic, ranking (recency, evidence, citations), replications
   *.pdf                local copies only, git-ignored (copyright)
