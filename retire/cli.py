@@ -640,6 +640,41 @@ def cmd_trades(settings, args) -> None:
                                          if c["n"] else "no plan has got this far yet"))
 
 
+def cmd_snapshots(settings, args) -> None:
+    """The nightly record of what each account held, and deposits, withdrawals and income."""
+    from . import snapshots
+
+    if args.action == "flow":
+        if not (args.account and args.kind and args.amount):
+            sys.exit("give --account, --kind and --amount")
+        if args.account not in settings.cash:
+            sys.exit(f"no account {args.account} in portfolio.yaml")
+        with db.connect() as conn:
+            try:
+                i = snapshots.add_flow(conn, date=args.date or datetime.now(settings.tz).date().isoformat(),
+                                       account=args.account, kind=args.kind, amount=args.amount, note=args.note or "")
+            except ValueError as e:
+                sys.exit(str(e))
+        print(f"Recorded {args.kind} #{i}. Update cash in portfolio.yaml too, if you haven't.")
+        return
+    with db.connect() as conn:
+        rows, odd = snapshots.report(conn), snapshots.check(conn)
+    if not rows:
+        print("No snapshots yet. The first is taken after the close, once snapshots.enabled is on in config.yaml.")
+        return
+    accounts = sorted({a for r in rows for a in r["accounts"]})
+    print(f"{'date':10} " + " ".join(f"{a:>12}" for a in accounts) + f" {'total':>12} {'of it cash':>12} {'S&P (SPY)':>10}")
+    for r in rows:
+        values = [r["accounts"].get(a, {}).get("total_value") for a in accounts]
+        print(f"{r['date']:10} " + " ".join(f"{fmt.money(v) if v is not None else '':>12}" for v in values)
+              + f" {fmt.money(r['total']):>12} {fmt.money(sum(a['cash'] for a in r['accounts'].values())):>12}"
+              + f" {r['spy_close']:>10,.2f}")
+    if odd:
+        print("\nChanges with no recorded trade, deposit, withdrawal or income:")
+        for line in odd:
+            print(f"  {line}")
+
+
 def cmd_escalate(settings, args) -> None:
     """Run the Opus investigation on logged alerts by hand (it costs money: see `retire usage`)."""
     closes = _closes_for(settings, args)
@@ -931,6 +966,14 @@ def main(argv: list[str] | None = None) -> None:
     td.add_argument("--sell", type=float, metavar="SHARES")
     td.add_argument("--buy", type=float, metavar="SHARES")
     td.add_argument("--note", help="add: why, or anything to remember")
+    sn = sub.add_parser("snapshots", help="what each account held at each close; record deposits and withdrawals")
+    sn.add_argument("action", nargs="?", choices=["list", "flow"], default="list",
+                    help="list (default) = every nightly snapshot; flow = record money that moved without a trade")
+    sn.add_argument("--account", help="flow: account id from portfolio.yaml, e.g. owner_a")
+    sn.add_argument("--kind", choices=["deposit", "withdrawal", "income"], help="flow: income = dividends, interest")
+    sn.add_argument("--amount", type=float, help="flow: dollars, always positive")
+    sn.add_argument("--date", help="flow: YYYY-MM-DD (default: today)")
+    sn.add_argument("--note", help="flow: anything to remember")
     es = sub.add_parser("escalate", help="have Opus investigate logged alerts with its tools (costs money)")
     es.add_argument("--alert", type=int, nargs="+", required=True)
     es.add_argument("--dry-run", action="store_true", help="write the plan email to out/ instead of sending")

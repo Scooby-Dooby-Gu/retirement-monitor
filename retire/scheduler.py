@@ -25,8 +25,8 @@ from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 from typing import Callable
 
-from . import db, jobs, notify
-from .config import Settings
+from . import db, jobs, notify, snapshots
+from .config import Settings, load_settings
 from .states import RunStatus
 
 log = logging.getLogger(__name__)
@@ -153,9 +153,16 @@ def _run_regime(settings: Settings, now: datetime) -> dict:
     return regime.run(settings)
 
 
+def _run_snapshot(settings: Settings, now: datetime) -> dict:
+    """Reads portfolio.yaml again: earlier jobs in this tick can take minutes, and a fill may have been entered."""
+    taken_at = db.now_iso()
+    return snapshots.run(load_settings(), now, taken_at)
+
+
 JOBS: list[Job] = [
     Job("leadwatch", _leadwatch_due, lambda s, now: _leadwatch_module().run(s)),
     Job("check", _check_due, lambda s, now: jobs.run_check(s)),
+    Job("snapshot", snapshots.due, _run_snapshot),
     Job("learn", _daily_after(lambda s: _learning(s).get("enabled", True), lambda s: _learning(s).get("time", "16:45")),
         lambda s, now: jobs.run_learn(s)),
     Job("trend", _daily_after(lambda s: _regime_cfg(s)["enabled"], lambda s: _regime_cfg(s)["time"]), _run_regime),

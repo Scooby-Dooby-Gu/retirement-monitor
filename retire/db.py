@@ -144,6 +144,34 @@ CREATE TABLE IF NOT EXISTS trade_marks (  -- each trade's close 5, 20 and 60 tra
     close    REAL NOT NULL,
     PRIMARY KEY (trade_id, horizon)
 );
+CREATE TABLE IF NOT EXISTS snapshots (    -- each account at each close (snapshots.py)
+    date        TEXT NOT NULL,        -- trading day, YYYY-MM-DD
+    account     TEXT NOT NULL,
+    taken_at    TEXT NOT NULL,        -- when portfolio.yaml was read for it (or for its last correction)
+    cash        REAL NOT NULL,
+    stock_value REAL NOT NULL,
+    total_value REAL NOT NULL,
+    spy_close   REAL NOT NULL,
+    PRIMARY KEY (date, account)
+);
+CREATE TABLE IF NOT EXISTS snapshot_positions (
+    date    TEXT NOT NULL,
+    account TEXT NOT NULL,
+    ticker  TEXT NOT NULL,
+    qty     REAL NOT NULL,
+    close   REAL NOT NULL,            -- actual close, not adjusted for dividends
+    value   REAL NOT NULL,
+    PRIMARY KEY (date, account, ticker)
+);
+CREATE TABLE IF NOT EXISTS cash_flows (   -- money that moved without a trade, so new money doesn't look like profit
+    id         INTEGER PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    date       TEXT NOT NULL,
+    account    TEXT NOT NULL,
+    kind       TEXT NOT NULL,         -- deposit | withdrawal | income (dividends and interest)
+    amount     REAL NOT NULL,         -- dollars, negative for a withdrawal
+    note       TEXT
+);
 CREATE TABLE IF NOT EXISTS lessons (      -- short notes Opus writes about its own past calls, read next time
     id          INTEGER PRIMARY KEY,
     created_at  TEXT NOT NULL,

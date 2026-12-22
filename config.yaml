@@ -173,6 +173,12 @@ regime:
   floor: 0.5                      # never below half (the alert rule covers company news)
   buyback_days: 180               # stop watching a SELL after this many days
 
+# What each account held at each close, kept in data/retire.db (retire/snapshots.py).
+snapshots:
+  enabled: true
+  time: "16:45"                   # Eastern, trading days; missed days are caught up
+  start: 2026-12-22               # first day to record
+
 learning:                         # score every call at 5 and 20 trading days
   enabled: true
   time: "16:45"

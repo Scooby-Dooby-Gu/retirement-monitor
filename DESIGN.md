@@ -264,6 +264,7 @@ swing check, learning loop, trend/regime, weekly review, recap); each job says w
 is finished once the run log has an `ok` or `market_closed` row for it (`partial` and `error` are retried):
 - **Swing checks** every 15 minutes from 09:45 to 15:45 ET, plus 16:15, on weekdays (config schedule.check_times). A missed check runs if the Mac wakes within 4 hours of its slot. If the market is closed that day, the run is recorded as `market_closed`.
 - **The recap** runs once the 1st at 08:00 ET has passed and the previous month's recap hasn't been sent. It catches up after sleep.
+- **The holdings snapshot** runs at 16:45 ET on trading days, one slot per day, and catches up for 30 days. A late run undoes trades and cash flows dated after its day.
 - **Errors** go into the run log. A "needs attention" email is sent at most once per day, and the next tick retries.
 
 ### 6.3 Data (`retire/market.py`)
@@ -503,7 +504,7 @@ News alerts during the month: none
 
 ## 9. Known limitations and next steps
 
-1. **No stored holdings history.** Recaps assume today's positions were held all period, so a trade changes the recorded history after the fact. **Next:** a daily snapshot table written after the 16:15 check.
+1. **No stored holdings history.** Recaps assume today's positions were held all period, so a trade changes the recorded history after the fact. Since 2026-12-22 a nightly job stores both accounts at each close (`retire/snapshots.py`). **Next:** have the recap use it.
 2. **News timing on intraday checks.** Google News RSS dates are coarse, and a 10:30 check may run before the explanatory articles are published. SEC filings (which need `SEC_CONTACT`) and Finnhub (which needs a free key) close most of this gap.
 3. **Large ETF members.** As §6.1 notes, when the stock is a big part of its own benchmark ETF, the abnormal move is understated. That is the safe direction.
 4. **Single local model, no fallback.** Consider adding `gemma4:12b` (standard backend, supports native structured output) as `fallback_model` if MLX output ever proves unreliable.

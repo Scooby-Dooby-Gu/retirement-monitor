@@ -8,6 +8,7 @@ Keeps the two account owners (Owner A and Owner B) up to date on the retirement 
 - **Agent plans:** an AI agent (Gemini 4 Neon by default) investigates each alert as a risk manager and emails a
   SELL / TRIM / HOLD plan. Nothing is traded unless you turn broker orders on (off by default) and confirm each
   one. Every plan is scored on paper against doing nothing, whether or not you follow it.
+- **Nightly snapshot:** each account's shares, cash, closing prices and total value, kept on this Mac.
 - **Monthly recap:** on the 1st, the previous month's performance vs. S&P 500 / Nasdaq, with a short narrative.
 
 ## How it works
@@ -142,6 +143,7 @@ flowchart LR
 
     T2([Trend<br/>trading days 16:30]):::trig --> R[Market regime and buy-back]:::code --> ER[/Email: regime or buy-back/]:::code
     T3([Learning<br/>weekdays 16:45]):::trig --> L[Score calls at 5 and 20 days,<br/>plans and trades at 5/20/60]:::code --> PC[(Outcomes for past_calls;<br/>lessons off)]:::code
+    T7([Holdings snapshot<br/>trading days 16:45]):::trig --> SN[(Shares, cash, closes and<br/>value of each account)]:::code
     T4([Weekly review<br/>Fridays 17:00]):::trig --> W[Risk numbers + Gemma note;<br/>limits can escalate]:::gemma --> EW[/Email: weekly review/]:::code
     W -. limit crossed .-> X
     T5([Monthly recap<br/>the 1st, 08:00]):::trig --> RC[Facts from code,<br/>narrative by Gemma]:::gemma --> EM[/Email: monthly recap/]:::code
@@ -270,6 +272,21 @@ config. Run them with `.venv/bin/python -m research.<name>`.
 | `lead_regime` | can a risk-on / risk-off stance be rebuilt from public market data? (needs a private labels file) |
 | `dspy_neon` | set-up to tune the Neon agent's prompt with DSPy / GEPA against a risk score; no optimiser run yet, own venv ([README](research/dspy_neon/README.md)) |
 
+## Nightly holdings snapshot
+
+After each close, `retire/snapshots.py` stores what each account held in `data/retire.db`. If the Mac was asleep it
+catches up (up to 30 days back) and undoes any trade dated after the missed day, so record every fill with its trade
+date. A fill reported after its day's snapshot is added to it on the next run. Money that moves without a trade is
+recorded separately, so new money doesn't look like profit. For each of these, update `portfolio.yaml` as well.
+
+```bash
+.venv/bin/python -m retire snapshots                # value at each close, and any change nobody recorded
+.venv/bin/python -m retire trades add --ticker ORCL --account owner_a --buy 5 --price 110.20 --date 2026-12-15
+.venv/bin/python -m retire snapshots flow --account owner_a --kind deposit --amount 500   # or withdrawal, income
+```
+
+The monthly recap doesn't use the snapshots yet; it still applies today's shares to the whole period.
+
 ## Local model notes
 
 - `gemma4:12b-mlx` via Ollama (≥ 0.35 for MLX builds). Ollama's MLX engine doesn't support constrained
@@ -277,4 +294,4 @@ config. Run them with `.venv/bin/python -m research.<name>`.
 - Gemma 4 "thinks" by default; `reasoning_effort: none` in `config.yaml` makes triage ~10x faster
   (about 5s) with the same answers on the benchmark.
 - Any OpenAI-compatible server works (LM Studio, `mlx_lm.server`): change `llm.base_url`.
-- The Mac must be awake. Missed checks catch up within 4 hours of their slot; missed recaps catch up on wake.
+- The Mac must be awake. Missed checks catch up within 4 hours of their slot; missed recaps and snapshots catch up on wake.
