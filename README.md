@@ -271,6 +271,7 @@ config. Run them with `.venv/bin/python -m research.<name>`.
 | `breadth_compare` | our own S&P 500 breadth vs the GitHub set |
 | `lead_regime` | can a risk-on / risk-off stance be rebuilt from public market data? (needs a private labels file) |
 | `dspy_neon` | set-up to tune the Neon agent's prompt with DSPy / GEPA against a risk score; no optimiser run yet, own venv ([README](research/dspy_neon/README.md)) |
+| `riskkit` | risk-management tools from the research, one tested module per paper, with one shared backtest harness that reads data/retire.db read-only ([README](research/riskkit/README.md)) |
 
 ## Nightly holdings snapshot
 

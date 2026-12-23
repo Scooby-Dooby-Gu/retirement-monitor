@@ -1,0 +1,33 @@
+# One entry per paper a strategy uses. `key` must match the strategy's PaperRef.key (a test checks this).
+# PDFs are NOT committed (copyright). Keep local copies as papers/<key>.pdf; they're git-ignored.
+# rank: grade (A best) and OpenAlex citations, copied from the research threads' rankings in project files risk-papers/.
+- key: moreira_muir_2017
+  title: Volatility-Managed Portfolios
+  url: https://doi.org/10.1111/jofi.12513
+  topic: volatility
+  rank: {grade: null, citations: null, source: risk-papers/volatility/}
+  replications: []        # later papers that test or dispute it, with one line each
+- key: grossman_zhou_1993
+  title: Optimal Investment Strategies for Controlling Drawdowns
+  url: https://doi.org/10.1111/j.1467-9965.1993.tb00044.x
+  topic: drawdown
+  rank: {grade: null, citations: 403, source: risk-papers/drawdown/ranking.csv}
+  replications: []
+- key: hurst2017
+  title: A Century of Evidence on Trend-Following Investing
+  url: https://doi.org/10.3905/jpm.2017.44.1.015
+  topic: regime
+  rank: {grade: A, citations: 318, source: risk-papers/regime/papers.csv}
+  replications: []
+- key: kritzman_li2010
+  title: Skulls, Financial Turbulence, and Risk Management
+  url: https://doi.org/10.2469/faj.v66.n5.3
+  topic: regime
+  rank: {grade: B, citations: 263, source: risk-papers/regime/papers.csv}
+  replications: []
+- key: kritzman_absorption2011
+  title: Principal Components as a Measure of Systemic Risk
+  url: https://doi.org/10.3905/jpm.2011.37.4.112
+  topic: regime
+  rank: {grade: B, citations: 465, source: risk-papers/regime/papers.csv}
+  replications: []
