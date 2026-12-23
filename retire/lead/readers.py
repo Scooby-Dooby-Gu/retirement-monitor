@@ -17,6 +17,18 @@ from ..config import Settings
 from . import book, cfg, context
 from .parse import _Read, apply_stated_weights
 
+
+def reply_line(settings: Settings, m: dict) -> str:
+    """The message a post replies to, as a line to put above the post ("" if it isn't a reply). Other members of the
+    server are not named to the models."""
+    r = m.get("reply_to")
+    if not r:
+        return ""
+    c = cfg(settings)
+    own = (r.get("author") or "").lower() in {a.lower() for a in c["authors"]}
+    who = f"{c['display_name']}'s own earlier message" if own else "another member's message"
+    return f'[in reply to {who}: "{" ".join((r.get("text") or "(not shown)").split())[:600]}"]\n'
+
 log = logging.getLogger(__name__)
 
 
@@ -111,7 +123,7 @@ def build_content(settings: Settings, msgs: list[dict], now: datetime | None = N
     content.append({"type": "text", "text": "NEW POSTS to read and sort:"})
     for m in msgs:
         when = (m["time"] or "")[:16].replace("T", " ")
-        content.append({"type": "text", "text": f"[#{m['channel']}] {m['author']} at {when} UTC:\n{m['text'] or '(no text)'}"})
+        content.append({"type": "text", "text": f"[#{m['channel']}] {m['author']} at {when} UTC:\n{reply_line(settings, m)}{m['text'] or '(no text)'}"})
         for mime, data in m.get("img_data", [])[:4]:
             content.append({"type": "image", "source": {"type": "base64", "media_type": mime,
                                                         "data": base64.b64encode(data).decode()}})
@@ -150,16 +162,26 @@ def extract_gemma(settings: Settings, msgs: list[dict]) -> dict | None:
     c = cfg(settings)
     try:
         b = book.load()
-        held = ", ".join(f"{t} {w:.4g}%" for t, w in sorted(b["weights"].items(), key=lambda x: -abs(x[1])))
-        book_line = f"His weights as last recorded ({b['as_of']}): {held}."
+        known = set(b["weights"]) | set(settings.tickers)
+        book_line = f"Stocks he held on {b['as_of']}, for spelling tickers only: {', '.join(sorted(b['weights']))}."
     except FileNotFoundError:
-        book_line = ""
+        known, book_line = set(settings.tickers), ""
+    first = min((m["time"] for m in msgs if m.get("time")), default=None)
+    before = datetime.fromisoformat(first.replace("Z", "+00:00")) if first else datetime.now(timezone.utc)
+    recent = "\n".join(f"{p['time'][:16].replace('T', ' ')}: {' '.join(p['text'].split())[:300]}"
+                       for p in context.recent_posts(before, days=14)[-20:] if p["text"])
     posts = "\n\n".join(f"[#{m['channel']}] {c['display_name']} at {(m['time'] or '')[:16].replace('T', ' ')} UTC:\n"
-                         f"{m['text'] or '(no text)'}" + (" [image attached, not shown]" if m.get("imgs") else "")
+                         f"{reply_line(settings, m)}{m['text'] or '(no text)'}" + (" [image attached, not shown]" if m.get("imgs") else "")
                          for m in msgs)
     system = (extract_system(settings) + "\n\nAlso give a one or two sentence plain summary of what he did. "
-              "Use his current weight below to work out weight_from_pct and a stated cut (\"half off\") when the "
-              "post doesn't give the numbers.\n" + book_line)
+              "Leave a weight null when the post doesn't give the number.\n"
+              "Take the ticker only from the new post or the message it replies to. If neither names it, use his earlier "
+              "posts only if one of them is clearly the trade he means. Otherwise the ticker is UNCLEAR: write UNCLEAR as "
+              "the ticker and say in the summary that he didn't name it. Never pick a name because he holds it. For an "
+              "option, write the ticker as he does, with the strike (e.g. 4100c).\n" + book_line)
+    if recent:
+        posts = ("EARLIER POSTS, already handled (context only, record no moves from them):\n" + recent
+                 + "\n\nNEW POSTS to read:\n" + posts)
     cfg_llm = dict(settings.llm, max_tokens=max(2000, int(settings.llm.get("max_tokens", 1200))))
     try:
         r, _meta = llm.structured(cfg_llm, system, posts, _Read, purpose="leadwatch_gemma")
@@ -168,8 +190,8 @@ def extract_gemma(settings: Settings, msgs: list[dict]) -> dict | None:
         return None
     d = r.model_dump()
     d["read_by"] = "gemma"
-    d = apply_stated_weights(msgs, d, c["list_channels"])
-    d["is_portfolio_change"] = bool(d["moves"])
+    d = apply_stated_weights(msgs, d, c["list_channels"], known=known, recent=recent)
+    d["is_portfolio_change"] = bool(d["moves"]) or bool(d.get("unclear"))
     return d
 
 
@@ -212,7 +234,7 @@ def jev_state(settings: Settings, msgs: list[dict], now: datetime | None = None,
     for m in msgs:
         when = (m["time"] or "")[:16].replace("T", " ")
         img = f" [{len(m.get('imgs') or [])} image(s) not shown]" if m.get("imgs") else ""
-        parts.append(f"[#{m['channel']}] {name} at {when} UTC: {m['text'] or '(no text)'}{img}")
+        parts.append(f"[#{m['channel']}] {name} at {when} UTC: {reply_line(settings, m)}{m['text'] or '(no text)'}{img}")
     return "\n\n".join(parts)
 
 

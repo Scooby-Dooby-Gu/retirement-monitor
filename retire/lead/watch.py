@@ -46,15 +46,24 @@ CREATE TABLE IF NOT EXISTS lead_messages (
     seen_at TEXT NOT NULL,
     alerted INTEGER NOT NULL DEFAULT 0,   -- states.LeadPost: 0 new, 1 emailed, 2 judged chatter and held back
     extraction TEXT               -- Opus's JSON read of the message batch it was in
+    , reply_to TEXT               -- JSON {id, author, text} of the message this post replies to; NULL if none
 );
 """
+
+
+def ensure_schema(conn) -> None:
+    """Create the table, and add the column that tables made before 2026-12-23 don't have."""
+    conn.executescript(SCHEMA_SQL)
+    if "reply_to" not in {r["name"] for r in conn.execute("PRAGMA table_info(lead_messages)")}:
+        conn.execute("ALTER TABLE lead_messages ADD COLUMN reply_to TEXT")
+
 
 # ------------------------------------------------------------------------------------------------- store
 def _store(channel: str, msgs: list[dict]) -> list[dict]:
     """Save messages, fill in grouped authors, return the ones not seen before."""
     new = []
     with db.connect() as conn:
-        conn.executescript(SCHEMA_SQL)
+        ensure_schema(conn)
         prev_author = None
         if msgs:
             row = conn.execute("SELECT author FROM lead_messages WHERE channel=? AND CAST(id AS INTEGER) < ? "
@@ -65,9 +74,14 @@ def _store(channel: str, msgs: list[dict]) -> list[dict]:
             prev_author = m["author"]
             if conn.execute("SELECT 1 FROM lead_messages WHERE id=?", (m["id"],)).fetchone():
                 continue
-            conn.execute("INSERT INTO lead_messages(id, channel, posted_at, author, text, images, seen_at) "
-                         "VALUES (?,?,?,?,?,?,?)", (m["id"], channel, m["time"], m["author"], m["text"],
-                                                   json.dumps(m["imgs"]), db.now_iso()))
+            r = m.get("reply_to")
+            if r and r.get("id"):   # prefer the stored message: Discord may shorten the quote
+                q = conn.execute("SELECT author, text FROM lead_messages WHERE id=?", (r["id"],)).fetchone()
+                if q and q["text"]:
+                    r = m["reply_to"] = dict(r, author=q["author"] or r.get("author"), text=q["text"])
+            conn.execute("INSERT INTO lead_messages(id, channel, posted_at, author, text, images, seen_at, reply_to) "
+                         "VALUES (?,?,?,?,?,?,?,?)", (m["id"], channel, m["time"], m["author"], m["text"],
+                                                     json.dumps(m["imgs"]), db.now_iso(), json.dumps(r) if r else None))
             new.append({**m, "channel": channel})
     return new
 
@@ -83,7 +97,7 @@ def login(settings: Settings) -> bool:
 
 def _is_seeded(channel: str) -> bool:
     with db.connect() as conn:
-        conn.executescript(SCHEMA_SQL)
+        ensure_schema(conn)
         return conn.execute("SELECT 1 FROM lead_messages WHERE channel=? LIMIT 1", (channel,)).fetchone() is not None
 
 
@@ -99,7 +113,8 @@ def deltas(settings: Settings, moves: list[dict], prices: dict[str, float]) -> l
     for mv in moves:
         t = mv["ticker"].upper()
         to = mv.get("weight_to_pct")
-        weights[t] = 0.0 if to is None and mv["action"] == "sell" else to
+        # "sell" with no weight means all of it, unless the name came only from the message he replied to
+        weights[t] = 0.0 if to is None and mv["action"] == "sell" and not mv.get("from_reply") else to
         instruments[t] = mv["instrument"]
         extra[t] = {"action": mv["action"], "from": mv.get("weight_from_pct")}
     return book.delta_rows(settings, weights, prices, restricted, instruments, extra)
@@ -173,6 +188,8 @@ def _run(settings: Settings, *, dry_run: bool = False, seed: bool = False) -> di
     tickers = ", ".join(dict.fromkeys(m["ticker"].upper() for m in changed)) if changed else ""
     name = c["display_name"]
     prefix = f"{name} view: " if verdict == "view_change" and not tickers else f"{name}: "
+    if (ex or {}).get("unclear"):
+        tickers = ""                     # the summary says what is and isn't clear (parse.unclear_summary)
     subject = prefix + (tickers or ((ex or {}).get("summary") or fresh[-1]["text"] or "new post")[:70])
     html = notify.render("leadwatch.html", name=name, msgs=fresh, ex=ex, rows=rows, full_rows=full_rows,
                          when=datetime.now(settings.tz).strftime("%a %b %-d, %-I:%M %p ET"),

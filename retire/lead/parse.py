@@ -106,17 +106,36 @@ def list_moves(text: str) -> list[dict]:
     return moves
 
 
-def apply_stated_weights(msgs: list[dict], ex: dict, list_channels=()) -> dict:
-    """Replace the model's weights with what the posts state. Drops moves whose ticker isn't in the posts."""
+def names_ticker(text: str, ticker: str) -> bool:
+    """Is `ticker` in `text` as a whole word? An option also counts by its strike: "SPX 4100C" is named by "4100c"."""
+    words = [ticker, *re.findall(r"\b\d{3,5}[cp]\b", ticker, re.I)]
+    return any(re.search(rf"(?<![A-Za-z0-9]){re.escape(w)}(?![A-Za-z0-9])", text or "", re.I) for w in words if w)
+
+
+def apply_stated_weights(msgs: list[dict], ex: dict, list_channels=(), known=(), recent: str = "") -> dict:
+    """Replace the model's weights with what the posts state, and keep only names the posts back up.
+
+    A move stays if its ticker is in a post, or in the message that post replies to (then it never gets a weight:
+    the quoted message's weight is the old one). Any other move is dropped and the read is marked `unclear`; if the
+    ticker is at least in his `recent` posts, it is offered in `maybe`. The model's summary goes to the email's
+    subject, so it is replaced too when it rests on a dropped move or names a `known` ticker the posts don't."""
     text = "\n".join(m.get("text") or "" for m in msgs)
+    quoted = "\n".join((m.get("reply_to") or {}).get("text") or "" for m in msgs)
     lists = [mv for m in msgs if m.get("channel") in list_channels for mv in list_moves(m.get("text") or "")]
     if lists:
         return dict(ex, full_list=True, moves=lists, weights_from="the posted list (code)")
-    out = []
+    out, maybe, unclear = [], [], False
     for mv in ex.get("moves") or []:
         tk = (mv.get("ticker") or "").upper()
-        if not tk or not re.search(rf"(?<![A-Za-z]){re.escape(tk)}(?![A-Za-z])", text, re.I):
-            continue   # the model named a ticker the posts don't mention
+        if not names_ticker(text, tk):
+            if names_ticker(quoted, tk):
+                out.append(dict(mv, weight_from_pct=None, weight_to_pct=None, from_reply=True,
+                                note=(mv.get("note") or "") + " (named in the message he replied to, no share count)"))
+                continue
+            unclear = True     # the model named a ticker the posts don't mention
+            if names_ticker(recent, tk) and tk not in maybe:
+                maybe.append(tk)
+            continue
         w = stated_weight(text, tk, mv.get("action", ""))
         act = mv.get("action")
         if w is not None and w < 0 and act in ("trim", "sell", "add", "buy", "other"):
@@ -125,4 +144,21 @@ def apply_stated_weights(msgs: list[dict], ex: dict, list_channels=()) -> dict:
             act = "cover" if act == "cover" else "sell"
         out.append(dict(mv, action=act, weight_from_pct=None, weight_to_pct=w,
                         note=(mv.get("note") or "") + ("" if w is not None else " (no weight stated, no share count)")))
-    return dict(ex, full_list=False, moves=out, weights_from="the post text (code)")
+    summary = ex.get("summary")
+    stray = any(re.search(rf"(?<![A-Za-z0-9]){re.escape(t)}(?![A-Za-z0-9])", summary or "")
+                and not names_ticker(text + "\n" + quoted, t) for t in known)
+    unclear = unclear or (stray and not out)
+    if unclear or stray:
+        summary = unclear_summary(msgs, out, maybe) if unclear else None
+    return dict(ex, summary=summary, full_list=False, moves=out, weights_from="the post text (code)",
+                unclear=unclear, maybe=maybe)
+
+
+def unclear_summary(msgs: list[dict], moves: list[dict], maybe: list[str]) -> str:
+    """The headline, written by code, when the posts don't say which name was traded."""
+    lead = "Ticker unclear" if not moves else ", ".join(m["ticker"].upper() for m in moves) + ", plus a ticker that's unclear"
+    if maybe:
+        lead += f" (maybe {', '.join(maybe)})"
+    posts = [m for m in msgs if TRADE_RX.search(m.get("text") or "")] or msgs
+    said = " ".join((posts[-1].get("text") or "").split()) if posts else ""
+    return f"{lead}: {said[:140]}" if said else lead

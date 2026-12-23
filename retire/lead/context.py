@@ -28,7 +28,7 @@ def _history_authors() -> set[str]:
 
 def latest_actions(settings: Settings, now: datetime | None = None, days: int = 60) -> list[dict]:
     """The trader's trades in the last `days`, newest first: the transcribed log plus moves the watcher has read since."""
-    from .watch import SCHEMA_SQL
+    from .watch import ensure_schema
 
     now = now or datetime.now(timezone.utc)
     out = []
@@ -36,7 +36,7 @@ def latest_actions(settings: Settings, now: datetime | None = None, days: int = 
         for r in csv.DictReader(TRADE_LOG.open()):
             out.append({"date": r["date"], "what": f"{r['action']} {r['instrument']}: {r['detail']}"})
     with db.connect() as conn:
-        conn.executescript(SCHEMA_SQL)
+        ensure_schema(conn)
         rows = conn.execute("SELECT posted_at, extraction FROM lead_messages WHERE extraction IS NOT NULL").fetchall()
     now_iso = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
     for r in rows:
@@ -66,7 +66,7 @@ def latest_actions(settings: Settings, now: datetime | None = None, days: int = 
 def recent_posts(before: datetime, days: int = 180, authors: set[str] | None = None) -> list[dict]:
     """The trader's own posts in the `days` before `before`, oldest first: the saved history file plus everything the
     watcher has stored since (both channels). Each is {id, time, channel, text, images}."""
-    from .watch import SCHEMA_SQL
+    from .watch import ensure_schema
 
     authors = {a.lower() for a in authors} if authors else _authors()
     lo = (before - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S")
@@ -81,7 +81,7 @@ def recent_posts(before: datetime, days: int = 180, authors: set[str] | None = N
                 posts[m["id"]] = {"id": m["id"], "time": m["time"], "channel": hist_channel,
                                   "text": m.get("text") or "", "images": len(m.get("imgs") or [])}
     with db.connect() as conn:
-        conn.executescript(SCHEMA_SQL)
+        ensure_schema(conn)
         for r in conn.execute("SELECT id, channel, posted_at, author, text, images FROM lead_messages"):
             if (r["author"] or "").lower() in authors:
                 posts[r["id"]] = {"id": r["id"], "time": r["posted_at"], "channel": r["channel"],

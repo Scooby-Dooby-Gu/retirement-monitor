@@ -289,3 +289,86 @@ def test_jev_state_and_classify_build_the_state_for_real(tmpdb, monkeypatch):
     monkeypatch.setattr(httpx, "post", lambda url, json, **kw: sent.update(json) or Resp())
     readers.classify_jev(s, msgs, notes=False)
     assert "Trimmed AAA" in sent["state"]
+
+
+# ---- replies and unnamed trades: a reply about an option, with no ticker in it, was once emailed as a trim of a stock
+# the model picked from the trader's holdings
+CUT = "Selling part of this to get my money back, the order only partly filled"
+
+
+def _gemma(monkeypatch, ticker, summary, action="trim"):
+    """Run the real extract_gemma with a faked model answer; returns the prompts it was sent."""
+    from types import SimpleNamespace
+    from retire import llm
+    sent = []
+
+    def fake(cfg_llm, system, prompt, model, purpose=None):
+        sent.append((system, prompt))
+        d = {"summary": summary, "full_list": False, "moves": [
+            {"ticker": ticker, "action": action, "instrument": "stock", "weight_from_pct": 2, "weight_to_pct": 1, "note": ""}]}
+        return SimpleNamespace(model_dump=lambda: d), {}
+
+    monkeypatch.setattr(llm, "structured", fake)
+    return sent
+
+
+REAL_GEMMA = readers.extract_gemma
+
+
+def _run_cut(tmpdb, monkeypatch, reply_to=None):
+    monkeypatch.setattr(readers, "extract_gemma", REAL_GEMMA)
+    monkeypatch.setattr(context, "HISTORY", tmpdb / "none.json")
+    subjects = []
+    monkeypatch.setattr(notify, "deliver", lambda subject, html, **kw: subjects.append((subject, html)) or "sent")
+    pages = {"chat": [_msg(1, "Lead", "Small position in the 4100c, 10 bps")]}
+    monkeypatch.setattr(leadwatch, "read_channels", lambda settings: pages)
+    monkeypatch.setattr(leadwatch.market, "latest_prices", lambda t: {"AAA": 100.0})
+    s = _settings()
+    s.raw["llm"] = {"model": "fake"}
+    leadwatch.run(s)
+    pages["chat"].append(dict(_msg(2, "Lead", CUT), reply_to=reply_to))
+    leadwatch.run(s)
+    return subjects[-1]
+
+
+def test_invented_ticker_never_reaches_the_subject_or_body(tmpdb, monkeypatch):
+    sent = _gemma(monkeypatch, "AAA", "Lead is trimming AAA by half.")
+    subject, html = _run_cut(tmpdb, monkeypatch)
+    assert subject.startswith("Lead: Ticker unclear: Selling part of this") and "AAA" not in subject + html
+    assert "doesn't say which name" in html and "Commentary" not in html
+    assert "Small position in the 4100c" in sent[0][1] and "AAA 5%" not in sent[0][0]   # his recent posts in, weights out
+
+
+def test_ticker_from_recent_posts_is_only_a_maybe(tmpdb, monkeypatch):
+    _gemma(monkeypatch, "4100c", "Lead is halving the 4100c.")
+    subject, html = _run_cut(tmpdb, monkeypatch)
+    assert subject.startswith("Lead: Ticker unclear (maybe 4100C)") and "a guess" in html
+
+
+def test_reply_names_the_trade_and_is_shown(tmpdb, monkeypatch):
+    sent = _gemma(monkeypatch, "SPX 4100C", "Lead is halving the 4100 calls.", action="sell")
+    # the preview is cut short; the stored message is used instead
+    subject, html = _run_cut(tmpdb, monkeypatch, {"id": "1001", "author": "Lead", "text": "Small position..."})
+    assert subject == "Lead: SPX 4100C" and "In reply to Lead" in html and "unclear" not in html
+    assert "in reply to Lead's own earlier message" in sent[0][1] and sent[0][1].count("Small position in the 4100c") == 2
+    with db.connect() as conn:
+        assert "4100c" in conn.execute("SELECT reply_to FROM lead_messages WHERE id='1002'").fetchone()[0]
+
+
+def test_name_from_a_reply_gets_no_share_count(tmpdb):
+    ex = {"summary": "Sold half of AAA.", "moves": [{"ticker": "AAA", "action": "sell", "instrument": "stock",
+                                                     "weight_from_pct": 5, "weight_to_pct": 0, "note": ""}]}
+    msg = {"channel": "chat", "text": "Sold half", "reply_to": {"author": "Bob", "text": "still in AAA 5%?"}}
+    out = parse.apply_stated_weights([msg], ex, known={"AAA"})
+    assert out["moves"][0]["weight_to_pct"] is None and out["summary"] == "Sold half of AAA."
+    assert all(r["delta"] is None for r in leadwatch.deltas(_settings(), out["moves"], {"AAA": 100.0}))
+    assert "another member's message" in readers.reply_line(_settings(), msg) and "Bob" not in readers.reply_line(_settings(), msg)
+
+
+def test_old_table_gains_the_reply_column(tmpdb):
+    with db.connect() as conn:
+        conn.executescript(leadwatch.SCHEMA_SQL.replace(", reply_to TEXT ", "-- "))
+        assert "reply_to" not in {r["name"] for r in conn.execute("PRAGMA table_info(lead_messages)")}
+        leadwatch.ensure_schema(conn)
+        leadwatch.ensure_schema(conn)
+        assert "reply_to" in {r["name"] for r in conn.execute("PRAGMA table_info(lead_messages)")}

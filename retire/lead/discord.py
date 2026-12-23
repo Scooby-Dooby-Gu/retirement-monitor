@@ -26,7 +26,8 @@ def _guild() -> str:
 
 # The DOM read used by every check. Grouped messages carry no author; the caller fills it in.
 _READ_JS = """() => [...document.querySelectorAll('li[id^="chat-messages-"]')].map(li => {
-  // A reply carries a preview of the message it answers, with its own content/username ids: skip it.
+  // A reply carries a preview of the message it answers, with its own content/username ids: keep it apart, in
+  // reply_to, so it is never mistaken for the post itself.
   const id = li.id.split('-').pop();
   const r = li.querySelector('[id^="message-reply-context-"]');
   const t = li.querySelector('[id^="message-timestamp-"] time') || li.querySelector('time');
@@ -35,8 +36,15 @@ _READ_JS = """() => [...document.querySelectorAll('li[id^="chat-messages-"]')].m
   const imgs = [...li.querySelectorAll('a[href*="/attachments/"], img[src*="/attachments/"]')]
       .filter(e => !(r && r.contains(e)))
       .map(e => e.href || e.src).filter(u => /\\.(png|jpe?g|webp|gif)/i.test(u));
+  let reply_to = null;
+  if (r) {
+    const rc = r.querySelector('[id^="message-content-"]');
+    const ra = r.querySelector('[id^="message-username-"]') || r.querySelector('[class*="username"]');
+    reply_to = {id: rc ? rc.id.split('-').pop() : null, author: ra ? ra.innerText.trim().replace(/^@/, '') : null,
+                text: (rc || r).innerText.trim()};
+  }
   return {id, time: t ? t.getAttribute('datetime') : null,
-          author: a ? a.innerText.trim() : null, text: c ? c.innerText : '', imgs: [...new Set(imgs)]};
+          author: a ? a.innerText.trim() : null, text: c ? c.innerText : '', imgs: [...new Set(imgs)], reply_to};
 })"""
 
 

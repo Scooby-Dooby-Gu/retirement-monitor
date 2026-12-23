@@ -42,6 +42,8 @@
 <tr><td style="padding:0 24px 8px 24px;">{{ moves_table(rows) }}
 <p style="margin:8px 0 0 0;font-size:12px;color:#8a857c;">Weights as {{ name }} stated them{% if ex and ex.weights_from %}, taken from {{ ex.weights_from }}{% endif %}; share counts are code arithmetic on each account's value at the latest delayed price (rounded down). Check the post before acting.</p>
 </td></tr>
+{% elif ex and ex.unclear %}
+<tr><td style="padding:12px 24px 4px 24px;font-size:14px;color:#6b6760;">This reads like a trade, but the post doesn't say which name{% if ex.maybe %}. From {{ name }}'s recent posts it may be {{ ex.maybe | join(', ') }}, which is a guess{% endif %}. Check it in Discord before acting.</td></tr>
 {% elif ex %}
 <tr><td style="padding:12px 24px 4px 24px;font-size:14px;color:#6b6760;">{% if ex.is_portfolio_change %}A change, but no weights were given, so no share deltas.{% else %}Commentary, no portfolio change.{% endif %}</td></tr>
 {% else %}
@@ -52,6 +54,7 @@
 {% for m in msgs %}
 <tr><td style="padding:6px 24px;">
   <div style="font-size:12px;color:#6b6760;">#{{ m.channel }} · {{ m.author }} · {{ to_et(m.time) }}</div>
+  {% if m.reply_to %}<div style="font-size:13px;color:#6b6760;border-left:3px solid #e4e0d8;padding-left:8px;margin-top:4px;">In reply to {{ m.reply_to.author or 'a message' }}: {{ (m.reply_to.text or '(not shown)') | truncate(300) }}</div>{% endif %}
   {% if m.text %}<div style="font-size:15px;line-height:1.5;white-space:pre-wrap;margin-top:4px;">{{ m.text }}</div>{% endif %}
   {% for u in m.imgs %}<div style="margin-top:6px;"><a href="{{ u }}"><img src="{{ u }}" style="max-width:100%;border-radius:6px;border:1px solid #e4e0d8;" alt="image posted by {{ name }}"></a></div>{% endfor %}
 </td></tr>
