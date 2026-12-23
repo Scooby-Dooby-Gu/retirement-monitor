@@ -41,6 +41,7 @@ securities:
   PLTR: { name: Palantir,             benchmark: IGV }
   SAP:  { name: SAP,                  benchmark: IGV }
   SNDK: { name: SanDisk,              benchmark: SMH }
+  SPXL: { name: Direxion Daily S&P 500 Bull 3X, benchmark: SPY }
   STX:  { name: Seagate,              benchmark: SMH }
   VEEV: { name: Veeva Systems,        benchmark: IGV }
   WDAY: { name: Workday,              benchmark: IGV }
