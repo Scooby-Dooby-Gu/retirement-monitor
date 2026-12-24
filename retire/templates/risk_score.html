@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block kicker %}Market signals · {{ when }}{% endblock %}
+{% block title %}{% if all_on %}All 3 market signals are on{% else %}{{ level }} of 3 market signals on{% endif %}{% endblock %}
+{% block body %}
+<tr><td style="padding:12px 24px 4px 24px;font-size:14px;line-height:1.55;">
+{% if all_on %}All three risk-on/risk-off signals now point to risk-on. You will get one more email when the score drops back below 3.
+{% else %}The score was 3 of 3 and has dropped to {{ level }} of 3. You will get another email the next time all three are on.{% endif %}
+</td></tr>
+<tr><td style="padding:8px 24px 4px 24px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="font-size:13px;border-collapse:collapse;">
+{% for key, v in votes.items() %}
+<tr><td style="padding:6px 4px;border-bottom:1px solid #f1eee8;"><b>{{ names[key] }}</b><br><span style="color:#6b6760;">{{ v.meaning }}</span></td>
+    <td style="padding:6px 4px;border-bottom:1px solid #f1eee8;text-align:right;white-space:nowrap;">{% if v.state == 'risk_on' %}<b style="color:#1a7f37;">on</b>{% else %}<b style="color:#cf222e;">off</b>{% endif %}<br><span style="color:#8a857c;">data {{ v.data_as_of }}</span></td></tr>
+{% endfor %}
+</table>
+</td></tr>
+<tr><td style="padding:8px 24px 12px 24px;font-size:12px;line-height:1.5;color:#8a857c;">
+For information only. The monthly market regime email, not this score, sets how much stock to hold.
+</td></tr>
+{% endblock %}

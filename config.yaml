@@ -206,6 +206,7 @@ breadth:                          # the agent's market_regime tool (retire/bread
   primary: own                    # own = our nightly Massive build (retire/breadth_build.py); repo = GitHub set only
   fallback: repo                  # dates our build lacks (before its warm-up, or when it is behind) use the GitHub set
   build_time: "17:30"             # nightly build, trading days, Eastern; catches up missed days on the next run
+  alert: true                     # email when all 3 risk signals turn on, and when the score drops back below 3
 
 # Orders at the broker for approved plans (retire/broker.py). Off: plans are emailed and you trade by hand.
 # When on, `retire plans approve N` shows each order with any warnings and sends it only after you type the total

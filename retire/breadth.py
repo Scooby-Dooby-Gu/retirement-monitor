@@ -34,7 +34,7 @@ from .market import nyse_open
 log = logging.getLogger(__name__)
 
 DEFAULTS = {"enabled": True, "cache_dir": str(DATA_DIR / "breadth"), "max_age_hours": 20, "primary": "own",
-            "fallback": "repo", "build_time": "17:30"}
+            "fallback": "repo", "build_time": "17:30", "alert": True}
 SOURCES = {
     "breadth_sp500.csv": "https://raw.githubusercontent.com/RThong/market-breadth-data/main/data/sp500.csv",
     "membership_sp500.csv": "https://raw.githubusercontent.com/RThong/market-breadth-data/main/data/membership/sp500.csv",
@@ -59,7 +59,7 @@ def cfg(settings: Settings | None) -> dict:
 # --------------------------------------------------------------------------------------------
 
 def _get(url: str) -> bytes:
-    r = httpx.get(url, timeout=30, follow_redirects=True, headers={"User-Agent": "Mozilla/5.0 (retire)"})
+    r = httpx.get(url, timeout=30, follow_redirects=True)   # no browser User-Agent: FRED stalls on "Mozilla/5.0"
     r.raise_for_status()
     return r.content
 

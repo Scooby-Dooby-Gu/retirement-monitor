@@ -957,6 +957,10 @@ renames. Backtests pass a cutoff, which hides rows from that date on and
 skips downloads. Rebuilt rules match a public trader's published calls on 79-82% of days; in 2008-2026 SPY
 backtests they cut the worst drawdown to about -27% to -34% (buy-and-hold -51%) at a cost of 1-5 points a year.
 
+Alert (`retire/risk_score.py`, job `risk_score`, added 2026-12-24): after the nightly breadth build, one email when
+the composite reaches 3 of 3 and one when it drops back below 3. The last state is kept in `runs` (kind
+`risk_score_state`). Stale or missing data is reported instead of judged. `breadth.alert: false` turns it off.
+
 ## Backtest risk scorecard (`retire/backtest.py`, added 2026-12-19)
 
 Since the agent is a risk manager, `retire backtest` leads with a risk scorecard rather than hit rate or dollars.

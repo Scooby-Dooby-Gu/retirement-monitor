@@ -140,6 +140,7 @@ flowchart LR
     T6([Breadth build<br/>trading days 17:30]):::trig --> BD[(Own S&P 500 breadth<br/>from Massive, GitHub set<br/>as backup; FRED Baa spread,<br/>VIX, VIX3M)]:::code
     BD --> MR[market_regime tool<br/>RORO composite, breadth<br/>participation, capitulation]:::code
     MR -. tool call .-> A
+    BD --> RS[/Email: all 3 risk<br/>signals on, or back<br/>below 3/]:::code
 
     T2([Trend<br/>trading days 16:30]):::trig --> R[Market regime and buy-back]:::code --> ER[/Email: regime or buy-back/]:::code
     T3([Learning<br/>weekdays 16:45]):::trig --> L[Score calls at 5 and 20 days,<br/>plans and trades at 5/20/60]:::code --> PC[(Outcomes for past_calls;<br/>lessons off)]:::code

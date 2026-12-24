@@ -148,6 +148,11 @@ def _run_breadth(settings: Settings, now: datetime) -> dict:
     return breadth_build.update(settings, today=now.date())
 
 
+def _run_risk_score(settings: Settings, now: datetime) -> dict:
+    from . import risk_score
+    return risk_score.run(settings, today=now.date())
+
+
 def _run_regime(settings: Settings, now: datetime) -> dict:
     from . import regime
     return regime.run(settings)
@@ -168,6 +173,8 @@ JOBS: list[Job] = [
     Job("trend", _daily_after(lambda s: _regime_cfg(s)["enabled"], lambda s: _regime_cfg(s)["time"]), _run_regime),
     Job("breadth", _daily_after(lambda s: _breadth_cfg(s)["enabled"] and _breadth_cfg(s)["primary"] == "own",
                                 lambda s: _breadth_cfg(s)["build_time"]), lambda s, now: _run_breadth(s, now)),
+    Job("risk_score", _daily_after(lambda s: _breadth_cfg(s)["alert"], lambda s: _breadth_cfg(s)["build_time"]),
+        _run_risk_score),
     Job("weekly", _weekly_due, lambda s, now: jobs.run_weekly(s)),
     Job("recap", _recap_due, _run_recap),
     Job("lessons", _lessons_due, _run_lessons),
