@@ -23,9 +23,9 @@ research/riskkit/
     trend_ensemble.py    Hurst, Ooi & Pedersen (2017), 1/3/12-month trend blend, per stock
     turbulence.py        Kritzman & Li (2010), Mahalanobis turbulence as a stress flag
     absorption.py        Kritzman, Li, Page & Rigobon (2011), absorption ratio spikes
-papers/
-  index.yaml           every paper used: link, topic, ranking (recency, evidence, citations), replications
-  *.pdf                local copies only, git-ignored (copyright)
+  papers/
+    index.yaml           every paper used: link, topic, ranking (recency, evidence, citations), replications
+    *.pdf                local copies only, git-ignored (copyright)
 tests/ (the repo's own tests folder)
   test_riskkit_contract.py     every strategy: paper listed, no lookahead, exposure in [0, 1], runs end to end
   test_riskkit_harness.py      the harness and the retire.db loader

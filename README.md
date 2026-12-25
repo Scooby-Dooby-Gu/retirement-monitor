@@ -8,6 +8,9 @@ Keeps the two account owners (Owner A and Owner B) up to date on the retirement 
 - **Agent plans:** an AI agent (Gemini 4 Neon by default) investigates each alert as a risk manager and emails a
   SELL / TRIM / HOLD plan. Nothing is traded unless you turn broker orders on (off by default) and confirm each
   one. Every plan is scored on paper against doing nothing, whether or not you follow it.
+- **Market signal email:** when all three risk signals (breadth, credit spread, volatility) turn on, and when they
+  drop back below three.
+- **Weekly review:** Friday's risk numbers with a short note on what changed.
 - **Nightly snapshot:** each account's shares, cash, closing prices and total value, kept on this Mac.
 - **Monthly recap:** on the 1st, the previous month's performance vs. S&P 500 / Nasdaq, with a short narrative.
 
@@ -23,8 +26,8 @@ launchd (every 15 min) → tick → due jobs
 ```
 
 Code does all the math; the LLM only classifies news and writes prose. The model's output is validated.
-Invented numbers, bad citations or contradictory labels are sent back for a retry. If the model is down,
-emails still go out with the numbers and raw headlines.
+Invented numbers, bad citations or contradictory labels are sent back for a retry. If the hosted news reader fails,
+local Gemma reads the news; if that fails too, emails still go out with the numbers and raw headlines.
 
 | File | Purpose |
 |---|---|
@@ -39,7 +42,7 @@ emails still go out with the numbers and raw headlines.
 ## Setup
 
 ```bash
-cp .env.example .env        # fill in SMTP + EMAIL_TO
+cp .env.example .env        # fill in SMTP + EMAIL_TO; OPENROUTER_API_KEY (news reader) and GEMINI_API_KEY (agent)
 cp portfolio.example.yaml portfolio.yaml   # your real holdings (git-ignored)
 .venv/bin/python -m retire test-email
 .venv/bin/python -m retire install-schedule --load
@@ -52,7 +55,7 @@ cp portfolio.example.yaml portfolio.yaml   # your real holdings (git-ignored)
 .venv/bin/python -m retire check --dry-run              # run the swing check, emails to out/
 .venv/bin/python -m retire check --force FIG --dry-run  # force a triage to see an alert email
 .venv/bin/python -m retire recap --month 2026-08 --dry-run
-.venv/bin/python -m retire bench                        # model speed + JSON validity on the triage task
+.venv/bin/python -m retire bench                        # local model speed + JSON validity on the triage task
 .venv/bin/python -m pytest tests/ -q                   # the test suite (see Tests below)
 ```
 
@@ -127,7 +130,7 @@ flowchart LR
     classDef paid fill:#e4d7f5,stroke:#6b44a8,color:#222
 
     T1([Swing check<br/>weekdays every 15 min<br/>09:45-15:45 and 16:15]):::trig --> D[Detector<br/>z >= 2.5 vs sector ETF<br/>and move >= 4%,<br/>or any move >= 8%]:::code
-    D --> G[Qwen triage, Gemma as backup<br/>news summary, event tags,<br/>does news explain the move?]:::paid
+    D --> G[Qwen reads the news,<br/>Gemma as backup:<br/>news summary, event tags,<br/>does news explain the move?]:::paid
     D --> M[Momentum rule<br/>SELL a drop below<br/>its 50-day average]:::code
     M --> EA[/Email: alert/]:::code
     G --> EA
@@ -248,7 +251,7 @@ learning job. The monthly recap shows your trades and every plan on paper, with 
 
 ```bash
 .venv/bin/pip install pytest hypothesis
-.venv/bin/python -m pytest tests/ -q      # about 300 tests, ~25 seconds; run tests/ only
+.venv/bin/python -m pytest tests/ -q      # about 370 tests; run tests/ only
 ```
 
 Every test runs against a temporary database, email folder and model-call log (`tests/conftest.py`), so nothing
@@ -269,6 +272,7 @@ config. Run them with `.venv/bin/python -m research.<name>`.
 | `signal_backtest` | do the two trend readings behind `trend_signals` hold on our own stocks? |
 | `vol_backtest` | which volatility estimate inverse-volatility sizing should use |
 | `memory_probe` | does a model remember prices after a past alert? (look-ahead check for backtests) |
+| `memory_recall` | can a model recall what a stock did from only its ticker and two dates? |
 | `breadth_compare` | our own S&P 500 breadth vs the GitHub set |
 | `lead_regime` | can a risk-on / risk-off stance be rebuilt from public market data? (needs a private labels file) |
 | `dspy_neon` | set-up to tune the Neon agent's prompt with DSPy / GEPA against a risk score; no optimiser run yet, own venv ([README](research/dspy_neon/README.md)) |

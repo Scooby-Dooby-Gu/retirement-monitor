@@ -1,8 +1,10 @@
 # Retirement Monitor: Design Document
 
-*First written 2026-09-30; last updated 2026-12-19.*
+*First written 2026-09-30; last updated 2026-12-25.*
 
-> Sections 1 to 10 describe the first build: Gemma only, alerts and recaps, no trading. Later additions are in
+> Sections 1 to 9 describe the first build: Gemma only, alerts and recaps, no trading. Since 2026-12-25 alert news is
+> read by Qwen4-35B, hosted on OpenRouter, with Gemma as backup (§5.1); where sections 2 to 4 say Gemma triages an
+> alert, the steps, prompt and checks are the same. The diagrams in section 10 are current. Later additions are in
 > section 11 onward: a tool-using agent (Gemini 4 Neon by default, prompted as a risk manager), sizing, paper
 > tracking, the market regime tool, and a broker gate with email approvals that is off by default. Where the two
 > disagree, the later sections and `config.yaml` are current.
@@ -17,9 +19,9 @@ This breaks down into four requirements:
 |---|---|
 | Track portfolio positions | `portfolio.yaml` holds both accounts. Values are computed from delayed prices. |
 | Free stock data (delay is fine) | Yahoo Finance via `yfinance`, with Massive (formerly Polygon, free plan) and a local SQLite cache as backups |
-| Alert on big one-day moves caused by **company news**, not the economy or markets | Detector adjusts for the sector, then the **News Triage Agent** (Gemma) explains the move |
+| Alert on big one-day moves caused by **company news**, not the economy or markets | Detector adjusts for the sector, then the **News Triage Agent** (Qwen4-35B, Gemma as backup) explains the move |
 | Monthly recap by email to both | **Recap Agent** (Gemma) writes a narrative over numbers calculated in code |
-| Use Gemma locally whenever possible | Triage, recaps and the weekly note run on `gemma4:12b-mlx` on Ollama. A paid model is used only for the tier-3 agent (§11). |
+| Use Gemma locally where it is good enough | Recaps, the weekly note and peer news run on `gemma4:12b-mlx` on Ollama. Paid models read the alert news (§5.1) and run the tier-3 agent (§11). |
 
 **Non-goals:**
 - It never trades on its own. The agent proposes SELL / TRIM / HOLD plans for the owners to approve; broker orders
@@ -227,6 +229,19 @@ One function, `structured(llm_cfg, system, user, schema, check)`, handles every 
 | **temperature 0.2** | Consistent output from run to run |
 | **2 attempts, then an optional `fallback_model`** | Currently `null`. If all attempts fail, `LLMError` is raised and the caller falls back to a numbers-only email. |
 
+### 5.1 The hosted news reader (added 2026-12-25)
+
+`hosted(cfg, system, user, schema, check)` asks a model on OpenRouter for the same JSON, with the same checks and one
+corrective retry. Triage uses it when `triage.hosted` is set in `config.yaml` (`qwen/qwen4-35b-a3b`, effort low):
+
+- On 60 past alerts Qwen misread 1 and Gemma 12, at about $0.0002 an alert.
+- A failed request (no key, timeout, HTTP error) or a second bad answer hands the alert to local Gemma at once. If
+  Gemma fails too, the numbers-only email goes out.
+- Only the ticker, the move and the headlines are sent; the prompt says "an investor", nothing about the owners. The
+  request asks for hosts that don't keep or train on prompts (`data_collection: deny`).
+- Recaps, the weekly note and peer news still use `structured()` and Gemma. Removing the `hosted` block puts triage
+  back on Gemma as well.
+
 ---
 
 ## 6. The deterministic parts, briefly
@@ -242,7 +257,7 @@ abnormal    = r_s − beta · r_b                            the part the sector
 sigma       = std(abnormal) over the last 60 days         how much this stock normally wanders on its own
 z           = abnormal / sigma
 
-flag  ⇔  |z| ≥ 2.5  AND  |r_s| ≥ 4%
+flag  ⇔  (|z| ≥ 2.5  AND  |r_s| ≥ 4%)  OR  |r_s| ≥ 8%
 ```
 
 - **Sector ETFs instead of SPY:**
@@ -252,15 +267,16 @@ flag  ⇔  |z| ≥ 2.5  AND  |r_s| ≥ 4%
   - XLB for AMRZ
 
   A software-wide selloff is a "macro" move for your holdings even when SPY is flat.
-- **Two conditions together:** the z-score catches moves that are unusual *for this stock*, and the 4% floor ignores moves that are unusual but too small to matter.
-- **Deduplication:** a ticker alerts once per day. It can alert again the same day only if the move grows by 5 more points in the same direction.
+- **Two conditions together:** the z-score catches moves that are unusual *for this stock*, and the 4% floor ignores moves that are unusual but too small to matter. Since 2026-12-18 a move of 8% or more alerts whatever its z-score (`detector.big_move_pct`).
+- **Deduplication:** a ticker alerts once per day. It can alert again the same day only if the move grows by 3 more points in the same direction (`detector.realert_extra_pct`).
 
 **Known limitation:** when a big member of the ETF drives the ETF itself (CRM is a large IGV holding), part of its own move gets counted as "sector". The detector then *understates* the abnormal move. That is the safe direction to be wrong in.
 
 ### 6.2 Scheduling (`retire tick`)
 
 `launchd` runs `tick` every 15 minutes. `tick` (`retire/scheduler.py`) walks a table of jobs (Discord watcher,
-swing check, learning loop, trend/regime, weekly review, recap); each job says which slots are due now, and a slot
+swing check, holdings snapshot, learning loop, trend/regime, breadth build, risk signal email, weekly review, recap,
+lessons round); each job says which slots are due now, and a slot
 is finished once the run log has an `ok` or `market_closed` row for it (`partial` and `error` are retried):
 - **Swing checks** every 15 minutes from 09:45 to 15:45 ET, plus 16:15, on weekdays (config schedule.check_times). A missed check runs if the Mac wakes within 4 hours of its slot. If the market is closed that day, the run is recorded as `market_closed`.
 - **The recap** runs once the 1st at 08:00 ET has passed and the previous month's recap hasn't been sent. It catches up after sleep.
@@ -489,7 +505,8 @@ News alerts during the month: none
 
 | Failure | Behavior |
 |---|---|
-| Ollama not running / model missing | `LLMError`. The alert goes out with numbers and the five newest headlines, and the recap goes out with tables only. |
+| Hosted news reader fails (no key, timeout, HTTP error, two bad answers) | Local Gemma reads the news for that alert |
+| Ollama not running / model missing | Alerts are unaffected while the hosted reader works. If both fail: `LLMError`. The alert goes out with numbers and the five newest headlines, and the recap goes out with tables only. |
 | Model returns invalid JSON or breaks a rule | One corrective retry with the specific error, then the degraded email as above |
 | Backend lacks structured output | Detected once per call; switches to schema-in-prompt |
 | Model rambles or thinks forever | `max_tokens` cap plus a 180s timeout, with no silent SDK retries |
@@ -507,14 +524,14 @@ News alerts during the month: none
 1. **No stored holdings history.** Recaps assume today's positions were held all period, so a trade changes the recorded history after the fact. Since 2026-12-22 a nightly job stores both accounts at each close (`retire/snapshots.py`). **Next:** have the recap use it.
 2. **News timing on intraday checks.** Google News RSS dates are coarse, and a 10:30 check may run before the explanatory articles are published. SEC filings (which need `SEC_CONTACT`) and Finnhub (which needs a free key) close most of this gap.
 3. **Large ETF members.** As §6.1 notes, when the stock is a big part of its own benchmark ETF, the abnormal move is understated. That is the safe direction.
-4. **Single local model, no fallback.** Consider adding `gemma4:12b` (standard backend, supports native structured output) as `fallback_model` if MLX output ever proves unreliable.
+4. **Single local model for recaps and notes.** Alert news has a backup since 2026-12-25 (§5.1); the recap and weekly note do not. Consider adding `gemma4:12b` (standard backend, supports native structured output) as `fallback_model` if MLX output ever proves unreliable.
 5. **Evaluation set.** The 22 historically flagged days from the backtest could become a regression set for prompt and model changes.
 
 ---
 
 ## 10. Architecture diagrams
 
-These are Mermaid diagrams. They render on GitHub, in VS Code (with the Mermaid extension) and in Obsidian.
+These are Mermaid diagrams. They render on GitHub, in VS Code (with the Mermaid extension) and in Obsidian. They cover the alert and recap paths; the README's process flow adds the other main scheduled jobs.
 
 ### 10.1 System overview
 
@@ -534,10 +551,12 @@ flowchart TB
             NOTIFY["notify.py<br/>Jinja2 → SMTP"]
         end
 
-        subgraph Agents["LLM agents (Gemma)"]
+        subgraph Agents["LLM agents"]
             TRI["News Triage Agent<br/>triage.py"]
             REC["Recap Agent<br/>recap.py"]
+            HOST["llm.hosted()<br/>schema · validate · retry"]
             LLM["llm.structured()<br/>schema · validate · retry"]
+            AGT["Investigating agent<br/>agent.py · tools<br/>plan, sized in code"]
         end
 
         OLLAMA[("Ollama<br/>gemma4:12b-mlx")]
@@ -549,10 +568,13 @@ flowchart TB
         CHECK --> PF
         RECAP --> MKT
         RECAP --> PF --> REC
-        TRI --> LLM
+        TRI --> HOST
+        HOST -. "if it fails" .-> LLM
         REC --> LLM
         LLM <--> OLLAMA
         TRI --> NOTIFY
+        TRI -->|every emailed alert| AGT
+        AGT --> NOTIFY
         REC --> NOTIFY
         MKT <--> DB
         CHECK --> DB
@@ -563,6 +585,8 @@ flowchart TB
     SEC["SEC EDGAR"] --> NEWS
     FH["Finnhub"] --> NEWS
     GN["Google News RSS"] --> NEWS
+    HOST <--> OR["OpenRouter<br/>Qwen4-35B"]
+    AGT <--> GEM["Gemini API<br/>Gemini 4 Neon"]
     NOTIFY -->|"Gmail SMTP"| INBOX["Owner A + Owner B"]
 ```
 
@@ -576,6 +600,7 @@ sequenceDiagram
     participant M as market.py
     participant D as detector.py
     participant N as news.py
+    participant Q as Qwen4-35B (OpenRouter)
     participant G as Gemma (Ollama)
     participant V as validators
     participant E as notify.py
@@ -595,20 +620,23 @@ sequenceDiagram
     DB-->>T: no
     T->>N: gather(CRM, Salesforce, 3 days)
     N-->>T: 12 numbered items
-    T->>G: system + move + items (+ schema)
-    G-->>T: 501 structured output unavailable
-    T->>G: retry with schema-in-prompt
-    G-->>T: JSON {earnings, company_specific, high, ...}
+    T->>Q: system + move + items + schema
+    Q-->>T: JSON {earnings, company_specific, high, ...}
     T->>V: schema + 6 rules
     alt a rule fails
         V-->>T: problem text
-        T->>G: "That response has a problem: ..."
-        G-->>T: corrected JSON
+        T->>Q: "That response has a problem: ..."
+        Q-->>T: corrected JSON
+    end
+    opt request failed or second answer also bad
+        T->>G: same prompt, same rules
+        G-->>T: JSON
     end
     V-->>T: ok
-    T->>E: render alert (numbers from code, prose from Gemma)
+    T->>E: render alert (numbers from code, prose from the model)
     E-->>T: emailed both
     T->>DB: save alert + run(ok)
+    Note over T: the agent then investigates and emails its plan
 ```
 
 ### 10.3 Monthly recap sequence
@@ -648,7 +676,13 @@ sequenceDiagram
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Native: attempt 1 (response_format json_schema)
+    [*] --> Hosted: alert news (triage.hosted set)
+    [*] --> Native: recap, weekly note, peer news (response_format json_schema)
+    Hosted --> HostedCheck: response
+    HostedCheck --> Success: schema OK and check() returns None
+    HostedCheck --> Hosted: first bad answer, sent back with feedback
+    HostedCheck --> Native: second bad answer
+    Hosted --> Native: no key, timeout or HTTP error
     Native --> PromptJSON: 501 structured output unavailable (no attempt used)
     Native --> Validate: response
     PromptJSON --> Validate: response
@@ -685,6 +719,8 @@ flowchart TD
 ```
 
 ### 10.6 Data model
+
+The core tables. Decisions, plans, trades, snapshots and the rest are in `retire/db.py`.
 
 ```mermaid
 erDiagram
@@ -723,7 +759,7 @@ erDiagram
     RUNS ||--o{ ALERTS : "produces"
 ```
 
-## 11. Three tiers: code, Gemma, an agent (added 2026-12-11)
+## 11. Three tiers: code, a news reader, an agent (added 2026-12-11)
 
 > Update 2026-12-18: tier 3 now runs on Gemini 4 Neon (`agent.provider: gemini`) and reviews every emailed move
 > alert (`escalation.every_alert: true`, at most 10 a day); its brief carries the momentum rule's call and the
@@ -771,8 +807,8 @@ are saved in `plans` as `pending`; `retire plans approve|reject N` records the a
 Each investigation also writes an `opus_agent` row to `decisions`, so `retire backtest` scores it next to
 the one-shot models. The one-shot prompt-v1 calls stay as they were (the 61-case backtest found v1 best).
 
-**Any provider (added 2026-12-12).** `agent.provider` picks the API: `anthropic` (default, the loop above) or
-`openrouter_chat`, any tool-calling model on OpenRouter (e.g. `openai/gpt-6.3-astra`, `google/gemini-4-neon`). A
+**Any provider (added 2026-12-12).** `agent.provider` picks the API: `gemini` (Google's API directly, in use since
+2026-12-16), `anthropic` (the loop above) or `openrouter_chat`, any tool-calling model on OpenRouter (e.g. `openai/gpt-6.3-astra`, `google/gemini-4-neon`). A
 small adapter per provider translates the same tools and messages (Anthropic `tool_use`/`tool_result` blocks vs
 OpenAI `tool_calls` and `role: "tool"` replies); the loop, the tools, the answer checks and the sizing are shared.
 On OpenRouter, `effort` becomes `reasoning.effort`, `max_tokens` is optional, and the cost OpenRouter reports goes
@@ -980,7 +1016,7 @@ rate and value-added tables that used to lead follow as secondary views.
 
 ## Tests
 
-About 300 pytest tests in `tests/` (run `pytest tests/` only). `conftest.py` points every test at a temporary
+About 370 pytest tests in `tests/` (run `pytest tests/` only). `conftest.py` points every test at a temporary
 database, email folder and model-call log. `tests/test_invariants.py` adds property-based tests with Hypothesis
 for sizing, the broker gate, email approvals, the market regime and portfolio math, including a stateful machine
 that plays random APPROVE / SEND / STOP / duplicate / clock / position-change sequences against a fake broker and
