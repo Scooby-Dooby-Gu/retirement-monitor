@@ -4,7 +4,7 @@ Keeps the two account owners (Owner A and Owner B) up to date on the retirement 
 
 - **Swing alerts:** checks every 15 minutes from 9:45 to 3:45 ET, plus 4:15, on trading days. Emails only when a holding moves
   sharply *relative to its sector* (so macro/sector days stay quiet), or by 8% or more on any day, with a news
-  summary from local Gemma.
+  summary from Qwen4-35B (hosted on OpenRouter; local Gemma takes over if it fails).
 - **Agent plans:** an AI agent (Gemini 4 Neon by default) investigates each alert as a risk manager and emails a
   SELL / TRIM / HOLD plan. Nothing is traded unless you turn broker orders on (off by default) and confirm each
   one. Every plan is scored on paper against doing nothing, whether or not you follow it.
@@ -17,7 +17,7 @@ Keeps the two account owners (Owner A and Owner B) up to date on the retirement 
 launchd (every 15 min) → tick → due jobs
   check: yfinance prices (Massive + saved prices as backup; Finnhub live quotes in market hours)
          → detector (abnormal return vs sector ETF, z-score; or any move of 8%+) → news (SEC 8-K, Finnhub, Google News)
-         → Gemma triage (JSON, validated) → alert email with the momentum rule's call
+         → Qwen triage (JSON, validated; Gemma as backup) → alert email with the momentum rule's call
          → Neon agent investigates → plan email (sizing from code; you approve, nothing is traded)
   recap: prices → portfolio math → Gemma narrative (every number checked against facts) → recap email
 ```
@@ -116,7 +116,7 @@ alerts, no news) and count a repeat SELL of a stock already sold as no trade.
 
 ## Process flow
 
-Who does each step: gray = code only, green = Gemma (local), purple = a paid model (the agent runs on any tool-calling model, Gemini 4 Neon by default), yellow = trigger.
+Who does each step: gray = code only, green = Gemma (local), purple = a paid model (the news reader is Qwen4-35B with Gemma as backup; the agent runs on any tool-calling model, Gemini 4 Neon by default), yellow = trigger.
 `launchd` runs `retire tick` every 15 minutes; times are Eastern.
 
 ```mermaid
@@ -127,7 +127,7 @@ flowchart LR
     classDef paid fill:#e4d7f5,stroke:#6b44a8,color:#222
 
     T1([Swing check<br/>weekdays every 15 min<br/>09:45-15:45 and 16:15]):::trig --> D[Detector<br/>z >= 2.5 vs sector ETF<br/>and move >= 4%,<br/>or any move >= 8%]:::code
-    D --> G[Gemma triage<br/>news summary, event tags,<br/>does news explain the move?]:::gemma
+    D --> G[Qwen triage, Gemma as backup<br/>news summary, event tags,<br/>does news explain the move?]:::paid
     D --> M[Momentum rule<br/>SELL a drop below<br/>its 50-day average]:::code
     M --> EA[/Email: alert/]:::code
     G --> EA
@@ -178,19 +178,19 @@ Baa spread (BAA10Y), VIX (VIXCLS) and 3-month VIX (VXVCLS) come from [FRED](http
 (Federal Reserve Bank of St. Louis). Files live in `data/breadth/` (git-ignored); `breadth:` in `config.yaml` sets
 the source (`primary: own`), the build time and when downloads refresh.
 
-## Three tiers: code, Gemma, an agent
+## Three tiers: code, a news reader, an agent
 
 ```
 tier 1  code, every 15 min   prices, detector, risk numbers, limits
-tier 2  Gemma, each alert    news summary + event tags (earnings miss, guidance cut, downgrade, ...);
-        and weekly review    weekly note on what changed in the portfolio's risk
+tier 2  Qwen, each alert     news summary + event tags (earnings miss, guidance cut, downgrade, ...)
+        Gemma, weekly        weekly note on what changed in the portfolio's risk
 tier 3  agent, each alert    looks things up with tools, proposes SELL / TRIM / HOLD and a plan; you approve
         and limits crossed
 ```
 
 The agent reviews every emailed alert (`config.yaml` `escalation.every_alert: true`). With it set to false, only
-escalations go to the agent: a move of 8% or more (2 x the 4% alert threshold), a serious news tag, Gemma
-unsure, or one holding over 35%. The weekly review also escalates a crossed limit (1-day VaR 4%, one holding
+escalations go to the agent: a move of 8% or more (2 x the 4% alert threshold), a serious news tag, the
+news reader unsure, or one holding over 35%. The weekly review also escalates a crossed limit (1-day VaR 4%, one holding
 35%, one sector 45%). The reasons are listed in the alert email and the agent's brief. Budget guards: $25 a
 month and 10 agent reviews a day.
 
@@ -289,8 +289,11 @@ recorded separately, so new money doesn't look like profit. For each of these, u
 
 The monthly recap doesn't use the snapshots yet; it still applies today's shares to the whole period.
 
-## Local model notes
+## Model notes
 
+- Alert news is read by `qwen/qwen4-35b-a3b` on OpenRouter (`config.yaml` `triage.hosted`), which gets the ticker,
+  the move and the headlines. On 60 past alerts it misread 1 and Gemma 12. If it fails, or the block is removed,
+  the local model below reads the news. Recaps, the weekly note and peer news always use the local model.
 - `gemma4:12b-mlx` via Ollama (≥ 0.35 for MLX builds). Ollama's MLX engine doesn't support constrained
   JSON output yet, so the client falls back to schema-in-prompt plus validation automatically.
 - Gemma 4 "thinks" by default; `reasoning_effort: none` in `config.yaml` makes triage ~10x faster

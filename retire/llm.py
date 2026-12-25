@@ -1,4 +1,5 @@
-"""Local LLM access over the OpenAI-compatible API (Ollama, LM Studio, mlx_lm.server)."""
+"""Structured (JSON) answers from a model: `structured` asks the local server over the OpenAI-compatible API (Ollama,
+LM Studio, mlx_lm.server); `hosted` asks a model on OpenRouter."""
 from __future__ import annotations
 
 import json
@@ -9,7 +10,7 @@ from typing import Callable, TypeVar
 from openai import APIStatusError, OpenAI
 from pydantic import BaseModel, ValidationError
 
-from . import llmlog
+from . import llmlog, providers
 
 log = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
@@ -36,10 +37,7 @@ def structured(llm_cfg: dict, system: str, user: str, schema: type[T],
     }
     errors: list[str] = []
 
-    schema_hint = (
-        "\n\nRespond with ONLY a JSON object (no prose, no code fences) matching this JSON Schema:\n"
-        + json.dumps(schema.model_json_schema())
-    )
+    schema_hint = _schema_hint(schema)
 
     for model in models:
         # Some backends (e.g. Ollama's MLX engine) don't support constrained JSON; then the schema
@@ -96,6 +94,54 @@ def structured(llm_cfg: dict, system: str, user: str, schema: type[T],
                 errors.append(f"{model}#{attempt}: {type(exc).__name__}: {str(exc)[:200]}")
                 break  # no point retrying the same model on transport errors
     raise LLMError("; ".join(errors))
+
+
+def hosted(cfg: dict, system: str, user: str, schema: type[T], check: Callable[[T], str | None] | None = None,
+           attempts: int = 2, purpose: str | None = None, ticker: str | None = None, http=None) -> tuple[T, dict]:
+    """`structured`, but on a hosted model (OpenRouter). cfg: model, effort, max_tokens, temperature, timeout_seconds.
+
+    A bad answer goes back once with the problem named. A failed request (no key, timeout, HTTP error) raises
+    LLMError at once, so the caller can fall back to the local model without waiting.
+    """
+    model = cfg["model"]
+    if http is None and not providers.has_key("openrouter_chat"):
+        raise LLMError(f"{model}: OPENROUTER_API_KEY is not set in .env")
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": user + _schema_hint(schema)}]
+    errors: list[str] = []
+    for attempt in range(1, attempts + 1):
+        t0 = time.monotonic()
+        body = {"model": model, "messages": list(messages), "temperature": cfg.get("temperature", 0.2),
+                "max_tokens": cfg.get("max_tokens", 8000), "reasoning": {"effort": cfg.get("effort", "low")},
+                "usage": {"include": True},
+                "provider": {"data_collection": "deny"}}   # only hosts that don't keep or train on the prompts
+        try:
+            data, cost = providers.openrouter_chat(
+                body, purpose=purpose or "triage", timeout=cfg.get("timeout_seconds", 60), http=http, ticker=ticker,
+                system=system, prompt=messages[-1]["content"],
+                settings={"effort": body["reasoning"]["effort"], "max_tokens": body["max_tokens"],
+                          "temperature": body["temperature"], "attempt": attempt})
+            content = _extract_json(data["choices"][0]["message"].get("content") or "")
+        except Exception as exc:  # noqa: BLE001  (timeout, HTTP error, no choices in the answer)
+            errors.append(f"{model}#{attempt}: {type(exc).__name__}: {str(exc)[:200]}")
+            break
+        try:
+            result = schema.model_validate_json(content)
+            problem = check(result) if check else None
+        except (ValidationError, json.JSONDecodeError) as exc:
+            result, problem = None, f"invalid JSON: {str(exc)[:200]}"
+        if problem is None:
+            meta = {"model": model, "attempt": attempt, "seconds": round(time.monotonic() - t0, 1), "cost_usd": cost}
+            log.info("LLM ok: %s", meta)
+            return result, meta
+        errors.append(f"{model}#{attempt}: {problem}")
+        messages += [{"role": "assistant", "content": content},
+                     {"role": "user", "content": f"That response has a problem: {problem} Return corrected JSON."}]
+    raise LLMError("; ".join(errors))
+
+
+def _schema_hint(schema: type[BaseModel]) -> str:
+    return ("\n\nRespond with ONLY a JSON object (no prose, no code fences) matching this JSON Schema:\n"
+            + json.dumps(schema.model_json_schema()))
 
 
 def _extract_json(text: str) -> str:

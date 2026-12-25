@@ -127,7 +127,7 @@ def test_alert_escalation_rules():
     assert "big move" in escalate.alert_reasons(s, _move(-8.0), calm, {"weight": 10})[0]
     bad = {"llm": calm["llm"] | {"event_tags": ["guidance_cut", "product_news"]}}
     assert escalate.alert_reasons(s, _move(-5.0), bad, {"weight": 10}) == ["news event: guidance cut"]
-    assert escalate.alert_reasons(s, _move(-5.0), {"llm": None}, {"weight": 10}) == ["Gemma couldn't summarise the news"]
+    assert escalate.alert_reasons(s, _move(-5.0), {"llm": None}, {"weight": 10}) == ["The news reader couldn't summarise the news"]
     unsure = {"llm": calm["llm"] | {"explains_move": False}}
     assert "doesn't explain" in escalate.alert_reasons(s, _move(-5.0), unsure, {"weight": 10})[0]
     assert "40% of the portfolio" in escalate.alert_reasons(s, _move(-5.0), calm, {"weight": 40})[0]

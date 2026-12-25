@@ -1,9 +1,9 @@
 """Tier 2 -> tier 3: decide in code whether an alert or the weekly review goes to Opus.
 
-Code makes the call from fixed rules, so Gemma can't talk its way out of an escalation:
+Code makes the call from fixed rules, so the news reader can't talk its way out of an escalation:
   - a big move: at least `big_move_multiple` x the alert threshold (default 2 x 4% = 8%)
-  - a serious news event tagged by Gemma (earnings miss, guidance cut, downgrade, lawsuit, ...)
-  - Gemma unsure: no summary, low confidence, no clear news, or it says the news doesn't explain the move
+  - a serious news event tagged by the news reader (earnings miss, guidance cut, downgrade, lawsuit, ...)
+  - the news reader unsure: no summary, low confidence, no clear news, or it says the news doesn't explain the move
   - portfolio limits (weekly review): 1-day VaR, one holding's weight, one sector's weight
 Budget caps (monthly dollars, runs per day) can stop an escalation; that is logged and shown in the email.
 """
@@ -40,7 +40,7 @@ def cfg(settings) -> dict:
 
 
 def alert_reasons(settings, move, triage_result: dict, position: dict | None) -> list[str]:
-    """Plain-English reasons to send this alert to the agent. Empty list = Gemma's summary is enough."""
+    """Plain-English reasons to send this alert to the agent. Empty list = the news summary is enough."""
     c = cfg(settings)
     if not c["enabled"]:
         return []
@@ -51,18 +51,18 @@ def alert_reasons(settings, move, triage_result: dict, position: dict | None) ->
     t = (triage_result or {}).get("llm")
     if t is None:
         if c["escalate_when_unsure"]:
-            reasons.append("Gemma couldn't summarise the news")
+            reasons.append("The news reader couldn't summarise the news")
     else:
         serious = [x for x in t.get("event_tags") or [] if x in c["escalate_on_tags"]]
         if serious:
             reasons.append("news event: " + ", ".join(x.replace("_", " ") for x in serious))
         if c["escalate_when_unsure"]:
             if t.get("confidence") == "low":
-                reasons.append("Gemma has low confidence in the cause")
+                reasons.append("The news reader has low confidence in the cause")
             elif t.get("catalyst_type") == "no_clear_news":
                 reasons.append("no clear news explains the move")
             elif t.get("explains_move") is False:
-                reasons.append("Gemma says the news doesn't explain a move this size")
+                reasons.append("The news reader says the news doesn't explain a move this size")
     if position and position.get("weight", 0) >= c["max_holding_weight_pct"]:
         reasons.append(f"{move.ticker} is {position['weight']:.0f}% of the portfolio "
                        f"(limit {c['max_holding_weight_pct']:.0f}%)")

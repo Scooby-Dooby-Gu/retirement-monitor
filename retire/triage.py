@@ -100,12 +100,12 @@ def _check(items: list[news.Item]):
 
 def triage(move: Move, name: str, llm_cfg: dict, triage_cfg: dict, as_of=None) -> dict:
     """Returns a dict ready for the email template and the alert log. Never raises.
+    The news is read by the hosted model in triage_cfg["hosted"] if one is set, else (or if it fails) by the local one.
     `as_of` (a past datetime) triages with only the news that was out by then (evalset.add_news)."""
     items = news.gather(move.ticker, name, triage_cfg["news_lookback_days"], triage_cfg["max_headlines"], as_of=as_of)
     result: dict = {"items": [it.to_dict() for it in items], "llm": None, "error": None}
     try:
-        t, meta = llm.structured(llm_cfg, system_prompt(), _prompt(move, name, items), Triage, check=_check(items),
-                                 purpose="triage", ticker=move.ticker)
+        t, meta = _read(move, name, items, llm_cfg, triage_cfg.get("hosted"))
         result["llm"] = t.model_dump() | {"meta": meta}
         result["sources"] = [items[i].to_dict() for i in t.source_ids[:3]]
     except llm.LLMError as exc:
@@ -113,6 +113,17 @@ def triage(move: Move, name: str, llm_cfg: dict, triage_cfg: dict, as_of=None) -
         result["error"] = str(exc)
         result["sources"] = [it.to_dict() for it in items[:5]]
     return result
+
+
+def _read(move: Move, name: str, items: list[news.Item], llm_cfg: dict, hosted_cfg: dict | None) -> tuple[Triage, dict]:
+    prompt, check = _prompt(move, name, items), _check(items)
+    if hosted_cfg:
+        try:   # the hosted prompt says "an investor": nothing about the owners leaves the Mac in this step
+            return llm.hosted(hosted_cfg, system_prompt({"who": "an investor"}), prompt, Triage, check=check,
+                              purpose="triage", ticker=move.ticker)
+        except llm.LLMError as exc:
+            log.warning("hosted news reader failed for %s, using the local model: %s", move.ticker, exc)
+    return llm.structured(llm_cfg, system_prompt(), prompt, Triage, check=check, purpose="triage", ticker=move.ticker)
 
 
 def should_suppress(result: dict, triage_cfg: dict) -> bool:

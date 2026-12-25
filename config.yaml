@@ -68,6 +68,10 @@ triage:
   max_headlines: 12
   # Suppress the alert if the model is confident the move is sector/macro, not company news.
   suppress_macro_with_confidence: [high, medium]
+  # Who reads the news for each alert. If the hosted model fails, the local model (llm: above) reads it instead.
+  # Only the ticker, the move and the headlines are sent. Remove this block to go back to the local model.
+  # 2026-12-25: on 60 past alerts, Qwen4-35B misread 1 and the local Gemma 12, at about $0.0002 an alert.
+  hosted: { model: qwen/qwen4-35b-a3b, effort: low, max_tokens: 8000, temperature: 0.2, timeout_seconds: 60 }   # OpenRouter
 
 peers:                            # peer news in the agent's brief and its peer_news tool (retire/peers.py)
   enabled: true

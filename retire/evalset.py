@@ -5,7 +5,7 @@ alert log or the monthly recap. Run decide/backtest against it with `retire --db
 
 `retire --db data/evalset.db evalset-news` then adds the news that was out at each alert (3:45 PM ET): Finnhub
 company headlines (the free plan keeps about a year, so older cases have none) and SEC 8-K/6-K filings accepted
-before then, triaged by the same local model as live alerts. A case the triage would have suppressed is kept but
+before then, triaged by the same model as live alerts. A case the triage would have suppressed is kept but
 marked sent = 0, as a live alert would be. `retire --db data/evalset.db evalset-key` writes the answer key
 (data/evalset/cases.csv): each case's later returns, and a dev/test split by date.
 

@@ -740,16 +740,16 @@ The monitor works in three tiers, each more capable and more expensive than the 
 | Tier | Who | When | What it does |
 |---|---|---|---|
 | 1 | Code | every 15 minutes, weekly | prices, detector, risk numbers (`analytics.py`), fixed limits, escalation rules (`escalate.py`) |
-| 2 | Gemma (local) | every alert, every weekly review | news summary, event tags (`earnings_miss`, `guidance_cut`, `downgrade`, ...), "does the news explain the move?", weekly risk note (`review.py`) |
+| 2 | Qwen4-35B on OpenRouter for alerts (`triage.hosted`, since 2026-12-25; Gemma if it fails), Gemma (local) for the weekly note | every alert, every weekly review | news summary, event tags (`earnings_miss`, `guidance_cut`, `downgrade`, ...), "does the news explain the move?", weekly risk note (`review.py`) |
 | 3 | Gemini 4 Neon (first built on Claude Opus 5.5; any tool-calling model) | every emailed alert (first: only when escalated) | investigates with tools, gives SELL / TRIM / HOLD with a plan for the owners to approve (`agent.py`) |
 
 ### 11.1 Escalation (tier 2 → 3)
 
-Code decides, from `config.yaml` `escalation`, so Gemma can't skip an escalation that should happen:
+Code decides, from `config.yaml` `escalation`, so the news reader can't skip an escalation that should happen:
 
 - a move of at least `big_move_multiple` × `detector.min_abs_move_pct` (2 × 4% = 8%)
-- a serious event tag from Gemma (`escalate_on_tags`)
-- Gemma unsure: no summary, low confidence, `no_clear_news`, or `explains_move: false`
+- a serious event tag from the news reader (`escalate_on_tags`)
+- the news reader unsure: no summary, low confidence, `no_clear_news`, or `explains_move: false`
 - one holding above `max_holding_weight_pct` (on alerts and weekly), portfolio 1-day VaR above `max_var_1d_pct`,
   or one sector above `max_sector_weight_pct` (weekly)
 
