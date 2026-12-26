@@ -70,7 +70,7 @@ triage:
   suppress_macro_with_confidence: [high, medium]
   # Who reads the news for each alert. If the hosted model fails, the local model (llm: above) reads it instead.
   # Only the ticker, the move, the headlines and the articles it opens are sent. Remove this block to go back to the
-  # local model. Headlines only, on 60 past alerts scored by hand: Qwen4-35B misread 1 and the local Gemma 12.
+  # local model. Headlines only, on 60 past alerts scored by hand: Qwen4-35B misread 2 and the local Gemma 11.
   hosted: { model: qwen/qwen4-35b-a3b, effort: low, max_tokens: 8000, temperature: 0.2, timeout_seconds: 60 }   # OpenRouter
   # News agent (retire/newsagent.py): the hosted model opens the articles it needs, and code checks that every cause it
   # names is dated and quoted from one. If it fails, the hosted model reads the headlines only, as before.

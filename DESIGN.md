@@ -236,7 +236,7 @@ One function, `structured(llm_cfg, system, user, schema, check)`, handles every 
 corrective retry. Triage uses it when `triage.hosted` is set in `config.yaml` (`qwen/qwen4-35b-a3b`, effort low):
 
 - Since the news agent (§5.2) this headlines-only reading is the first backup.
-- On 60 past alerts, scored by hand, Qwen misread 1 and Gemma 12 from the headlines, at about $0.0002 an alert.
+- On 60 past alerts, scored by hand, Qwen misread 2 and Gemma 11 from the headlines, at about $0.0002 an alert.
 - A failed request (no key, timeout, HTTP error) or a second bad answer hands the alert to local Gemma at once. If
   Gemma fails too, the numbers-only email goes out.
 - Only the ticker, the move and the headlines are sent; the prompt says "an investor", nothing about the owners. The

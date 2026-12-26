@@ -309,7 +309,7 @@ The monthly recap doesn't use the snapshots yet; it still applies today's shares
   (`triage.agent`, `retire/newsagent.py`) it gets the ticker, the move and up to 12 headlines, opens up to 6 articles, and
   reports dated events with a quote for each; code checks the quotes and dates against the text it opened. If that
   fails it reads the headlines only, and if that fails, or `triage.hosted` is removed, the local model below reads them.
-- Reading headlines only, on 60 past alerts scored by hand, Qwen misread 1 and Gemma 12. The news agent hasn't been
+- Reading headlines only, on 60 past alerts scored by hand, Qwen misread 2 and Gemma 11. The news agent hasn't been
   scored that way.
 - `agent.running_view` (off) adds up what recent dated news points to for a stock (`retire/running_view.py`). Its weights
   are judgment calls, and it hasn't been shown to predict anything.
