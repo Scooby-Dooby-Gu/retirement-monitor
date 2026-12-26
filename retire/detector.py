@@ -34,6 +34,11 @@ class Move:
         return asdict(self)
 
 
+def is_big(raw_pct: float, big_move_pct: float | None) -> bool:
+    """A raw move of big_move_pct or more, up or down (0 or None turns the rule off)."""
+    return bool(big_move_pct) and abs(raw_pct) >= big_move_pct
+
+
 def analyze(closes: pd.DataFrame, ticker: str, benchmark: str, *, z_threshold: float, min_abs_move_pct: float,
             beta_lookback_days: int = 250, vol_lookback_days: int = 60,
             big_move_pct: float | None = None) -> Move | None:
@@ -54,7 +59,7 @@ def analyze(closes: pd.DataFrame, ticker: str, benchmark: str, *, z_threshold: f
     z = abnormal / sigma if sigma > 0 else 0.0
     raw_pct = float(today[ticker]) * 100
     z_hit = bool(np.isfinite(z)) and abs(z) >= z_threshold and abs(raw_pct) >= min_abs_move_pct
-    big_hit = big_move_pct is not None and big_move_pct > 0 and abs(raw_pct) >= big_move_pct
+    big_hit = is_big(raw_pct, big_move_pct)
 
     return Move(
         ticker=ticker,

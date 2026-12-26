@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS alerts (
     raw_pct    REAL NOT NULL,
     abnormal_pct REAL NOT NULL,
     z          REAL NOT NULL,
-    sent       INTEGER NOT NULL,      -- 0 if suppressed by triage
+    sent       INTEGER NOT NULL,      -- 0 if held back by triage (a rise under 8% called sector news)
     triage     TEXT,                  -- JSON from the triage agent
     created_at TEXT NOT NULL
 );
@@ -233,10 +233,9 @@ def run_done(conn, kind: str, slot: str) -> bool:
     return row is not None
 
 
-def last_alert(conn, date: str, ticker: str):
-    return conn.execute(
-        "SELECT * FROM alerts WHERE date = ? AND ticker = ? ORDER BY id DESC LIMIT 1", (date, ticker)
-    ).fetchone()
+def alerts_on(conn, date: str, ticker: str) -> list[sqlite3.Row]:
+    """The day's alerts on one stock, oldest first, held-back ones too."""
+    return conn.execute("SELECT * FROM alerts WHERE date = ? AND ticker = ? ORDER BY id", (date, ticker)).fetchall()
 
 
 def save_alert(conn, date: str, ticker: str, raw_pct: float, abnormal_pct: float, z: float,

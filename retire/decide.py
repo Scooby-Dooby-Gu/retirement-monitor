@@ -113,6 +113,7 @@ def build_context(settings: Settings, alert, closes: pd.DataFrame) -> dict:
         "stats": stats, "ma50": ma50,
         "news_headline": llm.get("headline"), "news_summary": llm.get("summary"),
         "catalyst": llm.get("catalyst_type"), "news_confidence": llm.get("confidence"),
+        "causes": llm.get("causes") or [], "items": (tri or {}).get("items") or [],
         "sources": [s.get("title") for s in ((tri or {}).get("items") or (tri or {}).get("sources") or [])][:12],
     }
 

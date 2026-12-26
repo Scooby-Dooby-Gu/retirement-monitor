@@ -58,20 +58,28 @@ market_benchmarks: [SPY, QQQ]    # shown in recaps for context
 detector:
   z_threshold: 2.5               # abnormal move vs. the stock's own typical residual volatility
   min_abs_move_pct: 4.0          # AND the raw move must be at least this big
-  big_move_pct: 8.0              # OR alert on any move this big, whatever its z (sector news doesn't hold it back); 0 = off
+  big_move_pct: 8.0              # OR alert on any move this big, up or down; always emailed, whatever its z or news; 0 = off
   beta_lookback_days: 250
   vol_lookback_days: 60
-  realert_extra_pct: 3.0         # alert again same day only if the move grows by this much more (was 5.0)
 
 triage:
   news_lookback_days: 3
   max_headlines: 12
-  # Suppress the alert if the model is confident the move is sector/macro, not company news.
+  # Hold back a rise under detector.big_move_pct if the model is this confident it's sector/macro, not company news.
+  # Falls and bigger moves are always emailed.
   suppress_macro_with_confidence: [high, medium]
   # Who reads the news for each alert. If the hosted model fails, the local model (llm: above) reads it instead.
-  # Only the ticker, the move and the headlines are sent. Remove this block to go back to the local model.
-  # 2026-12-25: on 60 past alerts, Qwen4-35B misread 1 and the local Gemma 12, at about $0.0002 an alert.
+  # Only the ticker, the move, the headlines and the articles it opens are sent. Remove this block to go back to the
+  # local model. Headlines only, on 60 past alerts scored by hand: Qwen4-35B misread 1 and the local Gemma 12.
   hosted: { model: qwen/qwen4-35b-a3b, effort: low, max_tokens: 8000, temperature: 0.2, timeout_seconds: 60 }   # OpenRouter
+  # News agent (retire/newsagent.py): the hosted model opens the articles it needs, and code checks that every cause it
+  # names is dated and quoted from one. If it fails, the hosted model reads the headlines only, as before.
+  agent:
+    enabled: true
+    max_headlines: 12             # SEC filings first, then the newest; all are shown to the model, none ranked
+    max_articles: 6               # pages it may open per alert
+    max_seconds: 120              # then it must answer
+    browser: true                 # headless Chromium for pages that need scripts (playwright); no sign-ins
 
 peers:                            # peer news in the agent's brief and its peer_news tool (retire/peers.py)
   enabled: true
@@ -145,11 +153,13 @@ agent:                            # tier 3: a model with tools (retire/agent.py)
                                   # tools) at the cache price. explicit: also try a cachedContents entry for it; Google
                                   # doesn't offer that for Neon (2026-12-16), so it falls back to implicit
   cache_ttl_seconds: 600          # explicit cache lifetime
+  articles: true                  # its read_article tool: opens up to 4 items from its brief or news lookups per review
+  running_view: false             # true: what recent dated news adds up to (retire/running_view.py); not shown to predict anything
   brief: sizing                   # research brief: full, sizing (sizing methods only, no trend findings) or none
   max_turns: 10                   # API round trips per investigation
   timeout_seconds: 300
 
-tracing:                          # agent runs as traces in Arize Phoenix (retire/tracing.py); skipped when it's not running
+tracing:                          # agent runs and news reads as traces in Arize Phoenix (retire/tracing.py); skipped when it's not running
   enabled: true
   endpoint: http://localhost:6006
   project: retire

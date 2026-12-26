@@ -5,7 +5,7 @@ alert log or the monthly recap. Run decide/backtest against it with `retire --db
 
 `retire --db data/evalset.db evalset-news` then adds the news that was out at each alert (3:45 PM ET): Finnhub
 company headlines (the free plan keeps about a year, so older cases have none) and SEC 8-K/6-K filings accepted
-before then, triaged by the same model as live alerts. A case the triage would have suppressed is kept but
+before then, triaged by the same model as live alerts. A case live alerts would hold back (triage.should_suppress) is kept but
 marked sent = 0, as a live alert would be. `retire --db data/evalset.db evalset-key` writes the answer key
 (data/evalset/cases.csv): each case's later returns, and a dev/test split by date.
 
@@ -134,9 +134,10 @@ def add_news(settings: Settings, redo: bool = False, limit: int | None = None) -
                                 min_abs_move_pct=d["min_abs_move_pct"], vol_lookback_days=d["vol_lookback_days"],
                                 beta_lookback_days=d["beta_lookback_days"])
         as_of = datetime.fromisoformat(a["created_at"])          # 3:45 PM ET on the alert day, in UTC
-        res = triage.triage(move, settings.name(a["ticker"]), settings.llm, settings.triage, as_of=as_of)
+        res = triage.triage(move, settings.name(a["ticker"]), settings.llm, settings.triage, as_of=as_of, closes=upto)
+        res.pop("steps", None)                                    # for traces only; it repeats the article text
         res |= {"historical": True, "news_as_of": as_of.isoformat()}
-        sent = not triage.should_suppress(res, settings.triage)
+        sent = not triage.should_suppress(res, settings, move)
         with db.connect() as conn:
             conn.execute("UPDATE alerts SET triage = ?, sent = ? WHERE id = ?", (json.dumps(res), int(sent), a["id"]))
         out["cases"] += 1

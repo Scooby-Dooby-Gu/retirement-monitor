@@ -50,7 +50,18 @@ def run_check(settings: Settings, *, dry_run: bool = False, force: list[str] | N
             summary["errors"].append(f"{ticker}: {type(e).__name__}: {e}")
     if summary["errors"]:
         summary["status"] = "partial"  # not counted as done, so the slot is retried on the next tick
+    # Last, once every email is out: the news reads as traces, if Phoenix is running. Never raises.
+    from . import tracing
+    for read in summary.pop("news_reads", []):
+        tracing.export_news(settings, **read)
     return summary
+
+
+def _already_alerted(raw_pct: float, earlier: list, big_move_pct: float | None) -> bool:
+    """One alert on a fall and one on a rise per stock per day. `earlier`: today's alert rows on this stock. One that was
+    held back counts too, so it isn't read again at every check, until the move is big enough to be always emailed."""
+    return any((a["raw_pct"] < 0) == (raw_pct < 0) and (a["sent"] or not detector.is_big(raw_pct, big_move_pct))
+               for a in earlier)
 
 
 def _check_one(settings: Settings, ticker: str, closes, positions: dict, snap: dict, summary: dict,
@@ -69,18 +80,17 @@ def _check_one(settings: Settings, ticker: str, closes, positions: dict, snap: d
         return
 
     with db.connect() as conn:
-        prev = db.last_alert(conn, move.date, ticker)
-    if prev and ticker not in force:
-        grew = abs(move.raw_pct) >= abs(prev["raw_pct"]) + d["realert_extra_pct"]
-        same_dir = (move.raw_pct > 0) == (prev["raw_pct"] > 0)
-        if not (grew and same_dir):
-            log.info("%s already alerted today at %+.1f%%", ticker, prev["raw_pct"])
-            return
+        earlier = db.alerts_on(conn, move.date, ticker)
+    if ticker not in force and _already_alerted(move.raw_pct, earlier, d.get("big_move_pct")):
+        log.info("%s already alerted today at %s", ticker, ", ".join(f"{a['raw_pct']:+.1f}%" for a in earlier))
+        return
 
-    result = triage.triage(move, settings.name(ticker), settings.llm, settings.triage)
-    # A move caught only by the raw-move rule (detector.big_move_pct) is usually a sector move, so the
-    # "it's sector/macro news" suppression would always hold it back. Send it anyway.
-    suppressed = triage.should_suppress(result, settings.triage) and not move.big_move
+    result = triage.triage(move, settings.name(ticker), settings.llm, settings.triage, closes=closes)
+    read = {"move": move, "name": settings.name(ticker), "result": result, "alert_id": None, "held_back": None,
+            "label": "dry run" if dry_run else None}
+    summary.setdefault("news_reads", []).append(read)      # run_check traces these at the end and drops them
+    suppressed = triage.should_suppress(result, settings, move)
+    read["held_back"] = suppressed
     t = result.get("llm")
     calls = []
     # Tier 2 -> 3: fixed rules decide whether Opus takes a closer look (after this email goes out).
@@ -92,6 +102,7 @@ def _check_one(settings: Settings, ticker: str, closes, positions: dict, snap: d
         subject = f"{ticker} {move.raw_pct:+.1f}% today" + (f": {t['headline']}" if t else "")
         html = notify.render("alert.html", move=move, name=settings.name(ticker), t=t,
                              sources=result.get("sources", []), position=positions[ticker], snap=snap,
+                             sector_news=triage.called_sector_news(result, settings.triage), big_move_pct=d.get("big_move_pct"),
                              calls=calls, escalation=reasons, agent_name=_agent_name(settings))
         # deliver() queues the email for retry instead of raising, so the alert is always logged below
         # and the next check doesn't send a duplicate.
@@ -104,7 +115,13 @@ def _check_one(settings: Settings, ticker: str, closes, positions: dict, snap: d
                                      sent=not suppressed, triage={"llm": t, "error": result.get("error"),
                                                                   "sources": result.get("sources", []),
                                                                   # every headline, for the decision models
-                                                                  "items": result.get("items", [])})
+                                                                  "items": result.get("items", []),
+                                                                  # what the news agent opened, for the risk agent
+                                                                  "articles": result.get("articles", {}),
+                                                                  # its calls in the model-call log
+                                                                  "run_ref": result.get("run_ref"),
+                                                                  "agent_error": result.get("agent_error")})
+            read["alert_id"] = alert_id
             try:   # news vs no-news base rate, scored by the learning loop like a model (never blocks the alert)
                 news_prior.record(conn, alert_id, move.raw_pct, {"llm": t})
             except Exception:  # noqa: BLE001

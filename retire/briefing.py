@@ -18,7 +18,7 @@ from datetime import date, datetime, timedelta, timezone
 import httpx
 import pandas as pd
 
-from . import db, escalate, peers
+from . import db, escalate, peers, running_view
 from .config import Settings, env
 from .portfolio import combined_holdings
 
@@ -119,7 +119,7 @@ def _earnings(ticker: str, d: str, timeout: float = 5) -> str | None:
         return None
     end = (date.fromisoformat(d) + timedelta(days=120)).isoformat()
     r = httpx.get("https://finnhub.io/api/v1/calendar/earnings",
-                  params={"from": d, "to": end, "symbol": ticker, "token": key}, timeout=timeout)
+                  params={"from": d, "to": end, "symbol": ticker}, headers={"X-Finnhub-Token": key}, timeout=timeout)
     r.raise_for_status()
     rows = sorted((x for x in r.json().get("earningsCalendar") or [] if x.get("date")), key=lambda x: x["date"])
     if not rows:
@@ -147,6 +147,9 @@ def context_lines(settings: Settings, c: dict, closes: pd.DataFrame, reasons: li
         add("book", lambda: _book(settings, c, closes))
         add("same day", lambda: _same_day(conn, c))
         add("history", lambda: _history(conn, c))
+        if settings.raw.get("agent", {}).get("running_view"):
+            add("running view", lambda: running_view.text(running_view.view(
+                running_view.saved_causes(conn, c["ticker"], c["date"], c["alert_id"]) + (c.get("causes") or []), c["date"])))
     if live:
         add("lead", lambda: _lead(settings, c["ticker"], datetime.now(timezone.utc)))
         add("earnings", lambda: _earnings(c["ticker"], c["date"]))

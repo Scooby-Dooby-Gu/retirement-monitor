@@ -1,4 +1,7 @@
-"""News triage agent: given a flagged move and the recent news, decide what (if anything) explains it."""
+"""News triage: given a flagged move and the recent news, decide what (if anything) explains it.
+
+Three readers, best first: the news agent, which opens articles (newsagent.py, config triage.agent), the hosted model on
+headlines only (triage.hosted), and the local model on headlines only. Each takes over if the one before it fails."""
 from __future__ import annotations
 
 import json
@@ -8,8 +11,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from . import llm, news, owners
-from .detector import Move
+from . import llm, llmlog, news, newsagent, owners
+from .detector import Move, is_big
 
 log = logging.getLogger(__name__)
 FIGURE_RE = re.compile(r"[$%]|\d+\.\d+|\d+\s*percent", re.I)
@@ -98,15 +101,37 @@ def _check(items: list[news.Item]):
     return check
 
 
-def triage(move: Move, name: str, llm_cfg: dict, triage_cfg: dict, as_of=None) -> dict:
+def triage(move: Move, name: str, llm_cfg: dict, triage_cfg: dict, as_of=None, closes=None) -> dict:
     """Returns a dict ready for the email template and the alert log. Never raises.
-    The news is read by the hosted model in triage_cfg["hosted"] if one is set, else (or if it fails) by the local one.
+    With triage_cfg["agent"] and ["hosted"] set, the news agent opens articles first. If it fails, the hosted model reads
+    the headlines, and if that fails (or isn't set), the local one does. `closes` lets the agent look up past moves.
+    `run_ref` in the result labels this read's calls in the model-call log; `steps` and `agent_error` are for tracing.py.
     `as_of` (a past datetime) triages with only the news that was out by then (evalset.add_news)."""
-    items = news.gather(move.ticker, name, triage_cfg["news_lookback_days"], triage_cfg["max_headlines"], as_of=as_of)
-    result: dict = {"items": [it.to_dict() for it in items], "llm": None, "error": None}
+    agent_cfg = triage_cfg.get("agent") if triage_cfg.get("hosted") else None
+    ref, steps, agent_error = newsagent.new_ref(move.ticker), [], None
+    use_agent = bool(agent_cfg and agent_cfg.get("enabled", True))
+    if use_agent:
+        limit = agent_cfg.get("max_headlines", newsagent.DEFAULTS["max_headlines"])
+        items = news.gather(move.ticker, name, triage_cfg["news_lookback_days"], limit, as_of=as_of)[:limit]
+        try:
+            t, desk = newsagent.run(move, name, items, triage_cfg["hosted"], agent_cfg, closes=closes, now=as_of,
+                                    ref=ref, steps=steps)
+            return {"items": [it.to_dict() for it in items], "llm": t, "error": None,
+                    "sources": [items[i].to_dict() for i in t["source_ids"]],
+                    "articles": {str(i): a.to_dict() for i, a in desk.read.items()}, "run_ref": ref, "steps": steps,
+                    "agent_error": None}
+        except Exception as exc:  # noqa: BLE001  (an alert never waits on the agent)
+            log.warning("news agent failed for %s, reading headlines only: %s", move.ticker, exc)
+            agent_error = f"{type(exc).__name__}: {exc}"[:1000]
+        items = items[: triage_cfg["max_headlines"]]
+    else:
+        items = news.gather(move.ticker, name, triage_cfg["news_lookback_days"], triage_cfg["max_headlines"], as_of=as_of)
+    result: dict = {"items": [it.to_dict() for it in items], "llm": None, "error": None, "run_ref": ref, "steps": steps,
+                    "agent_error": agent_error}
     try:
-        t, meta = _read(move, name, items, llm_cfg, triage_cfg.get("hosted"))
-        result["llm"] = t.model_dump() | {"meta": meta}
+        with llmlog.context(ref=f"{ref}:headlines"):
+            t, meta = _read(move, name, items, llm_cfg, triage_cfg.get("hosted"))
+        result["llm"] = t.model_dump() | {"meta": meta} | ({"basis": "headlines"} if use_agent else {})
         result["sources"] = [items[i].to_dict() for i in t.source_ids[:3]]
     except llm.LLMError as exc:
         log.error("triage failed for %s: %s", move.ticker, exc)
@@ -126,12 +151,20 @@ def _read(move: Move, name: str, items: list[news.Item], llm_cfg: dict, hosted_c
     return llm.structured(llm_cfg, system_prompt(), prompt, Triage, check=check, purpose="triage", ticker=move.ticker)
 
 
-def should_suppress(result: dict, triage_cfg: dict) -> bool:
+def called_sector_news(result: dict, triage_cfg: dict) -> bool:
+    """The news reader is confident that the move is sector or market news, not news about the company."""
     t = result.get("llm")
     return bool(
         t and t["catalyst_type"] == "macro_or_sector" and not t["company_specific"]
         and t["confidence"] in triage_cfg.get("suppress_macro_with_confidence", [])
     )
+
+
+def should_suppress(result: dict, settings, move: Move) -> bool:
+    """Hold the alert back: only a rise under detector.big_move_pct that the reader calls sector news. Falls and big moves
+    are always emailed, so a wrong label can't hide them."""
+    small_rise = move.raw_pct > 0 and not is_big(move.raw_pct, settings.detector.get("big_move_pct"))
+    return small_rise and called_sector_news(result, settings.triage)
 
 
 if __name__ == "__main__":  # quick manual test: python -m retire.triage

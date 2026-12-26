@@ -32,7 +32,7 @@ def _settings(**esc):
     raw = {"securities": {"AAA": {"name": "Aaa Corp", "benchmark": "IGV"}, "BBB": {"benchmark": "SPY"}},
            "market_benchmarks": ["SPY", "QQQ"], "schedule": {"timezone": "America/New_York"},
            "detector": {"min_abs_move_pct": 4.0, "z_threshold": 2.5, "beta_lookback_days": 250,
-                        "vol_lookback_days": 60, "realert_extra_pct": 5.0},
+                        "vol_lookback_days": 60},
            "triage": {"suppress_macro_with_confidence": ["high"]},
            "llm": {"base_url": "http://127.0.0.1:9/v1", "model": "none", "timeout_seconds": 1},
            "escalation": esc, "agent": {"max_turns": 4}}

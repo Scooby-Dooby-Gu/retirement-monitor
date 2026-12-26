@@ -28,13 +28,28 @@
 </td></tr>
 
 <tr><td style="padding:8px 24px;font-size:15px;line-height:1.6;">
+{% if sector_news %}
+  <p style="margin:0 0 10px 0;padding:10px;background:#faf9f6;border-radius:8px;font-size:14px;"><strong>The news reader called this sector news, not news about {{ name }}.</strong>
+  {{ move.ticker }} moved {{ move.raw_pct | pct }}; its sector fund, {{ move.benchmark }}, moved {{ move.benchmark_pct | pct }}.{% if move.raw_pct < 0 %} You get every alert on a fall, whatever the news reader calls it.{% elif big_move_pct %} You get every move of {{ '%g' % big_move_pct }}% or more, whatever the news reader calls it.{% endif %}</p>
+{% endif %}
 {% if t %}
   <p style="margin:0 0 8px 0;">{{ t.summary }}</p>
   <p style="margin:0;font-size:13px;color:#6b6760;">
-    Likely cause: <strong>{{ t.catalyst_type | replace('_', ' ') }}</strong> ·
+    {{ 'Type of news' if t.causes else 'Likely cause' }}: <strong>{{ t.catalyst_type | replace('_', ' ') }}</strong> ·
     {{ 'company-specific' if t.company_specific else 'not company-specific' }} ·
     {{ t.confidence }} confidence
   </p>
+{% if t.causes %}
+  <div style="font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:#6b6760;margin:14px 0 4px 0;">What may explain it, and when it happened</div>
+  {% for c in t.causes %}
+  <p style="margin:0 0 8px 0;font-size:14px;line-height:1.5;">
+    <strong>{{ {'new': 'New', 'undated': 'Reported today, may be older', 'time unknown': 'The day before, time not known'}.get(c.timing, 'Already out') }}{{ ', background only' if c.role == 'background' }}:</strong> {{ c.event }}
+    <span style="font-size:12px;color:#6b6760;"><br>{{ c.event_date }}{% if c.after_close %}, after the close{% endif %}{% if c.date_basis == 'approximate' %} (approximate){% elif c.date_basis == 'publish time' %} (date the article was published){% endif %}{% if c.timing not in ('new', 'undated') and c.reaction %}. {{ move.ticker }} moved {{ c.reaction.stock_pct | pct }} and {{ move.benchmark }} {{ c.reaction.sector_pct | pct }} on {{ c.reaction_day }}{% endif %}{% if c.timing == 'time unknown' %}. If it came out after the close, the first reaction is the move in this alert{% endif %}{% if c.basis == 'headline only' %}. From the headline only: the article couldn't be opened{% elif c.basis == 'partial' %}. From a free preview{% endif %}{% if c.tied %}. A recent article ties it to the move{% endif %}</span>
+  </p>
+  {% endfor %}
+{% elif t.basis == 'headlines' %}
+  <p style="margin:8px 0 0 0;font-size:12px;color:#8a857c;">Based on headlines only; the articles weren't opened.</p>
+{% endif %}
 {% else %}
   <p style="margin:0;">The AI summary wasn't available for this alert, so here are the most recent headlines as found.</p>
 {% endif %}

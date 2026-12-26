@@ -33,8 +33,7 @@ Derived state machines (no status column; the rule lives in the code named):
       none ─▶ failed | answered; failed ─▶ answered. An answer is replaced only by another answer (a redo; its
       scores and lesson are dropped), and a live answer only by another live one: a backfill made with hindsight
       or a failed redo can't replace the record of what the model said at the time.
-  re-alert, jobs._check_one: a second alert for a ticker on the same day only when the move grew by
-      detector.realert_extra_pct in the same direction.
+  repeat alerts, jobs._already_alerted: at most one alert on a fall and one on a rise per ticker per day.
   buy-back, regime.buyback_signals: a momentum SELL arms it; the first close above the 50-day average after the
       sell fires it once (runs kind "buyback", slot per alert); it disarms after regime.buyback_days.
   market regime, regime.run: the exposure (100 / 75 / 50%) is the detail of the last ok "regime" run; each month
