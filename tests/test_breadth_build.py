@@ -69,8 +69,8 @@ def test_fetch_days_writes_files_and_stops_on_error(tmp_path):
                "2026-12-16": _Resp(403), "2026-12-17": _Resp(500), "2026-12-18": _Resp(200, {"results": []})}
     calls = []
 
-    def get(url, params):
-        assert "apiKey" in params
+    def get(url, params, key):
+        assert key == "k" and "apiKey" not in params
         calls.append(url[-10:])
         return answers[url[-10:]]
 
@@ -83,8 +83,27 @@ def test_fetch_days_writes_files_and_stops_on_error(tmp_path):
     assert json.loads((bb.cache_dir(tmp_path) / "_downloaded.json").read_text()) == {"2026-12-15": "2026-12-18"}
 
 
+def test_splits_follow_the_next_page_with_the_key_in_the_header(tmp_path, monkeypatch):
+    """The second page keeps its page marker, and no address holds the key."""
+    cache = bb.cache_dir(tmp_path)
+    cache.mkdir(parents=True)
+    (cache / "_downloaded.json").write_text(json.dumps({"2026-12-15": "2026-12-15"}))
+    split = {"ticker": "X", "execution_date": "2026-12-16", "split_from": 1, "split_to": 2}
+    sent = []
+
+    def fake(url, **kw):
+        sent.append(httpx.Request("GET", url, params=kw["params"], headers=kw["headers"]))
+        more = {"next_url": bb.SPLITS + "?cursor=abc"} if len(sent) == 1 else {}
+        return httpx.Response(200, json={"results": [split]} | more, request=sent[-1])
+
+    monkeypatch.setattr(httpx, "get", fake)
+    assert bb.sync_splits("sekret", date(2026, 12, 18), tmp_path, limiter=_NoWait()) == 2
+    assert len(sent) == 2 and sent[1].url.params["cursor"] == "abc"
+    assert all("sekret" not in str(r.url) and r.headers["Authorization"] == "Bearer sekret" for r in sent)
+
+
 def test_network_error_is_reported_not_raised(tmp_path):
-    def get(url, params):
+    def get(url, params, key):
         raise httpx.ConnectError("down")
 
     out = bb.fetch_days([date(2026, 12, 15)], "k", tmp_path, get=get, limiter=_NoWait())
@@ -109,7 +128,7 @@ def test_update_fetches_builds_and_waits_for_today(tmp_path):
                   "new_low_52w": 1}).to_csv(tmp_path / "breadth_sp500.csv", index=False)
     rng = np.random.default_rng(0)
 
-    def get(url, params):
+    def get(url, params, key):
         d = url[-10:]
         if d == "2026-12-18":
             return _Resp(200, {"results": []})          # today's bars not out yet

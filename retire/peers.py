@@ -67,8 +67,8 @@ def _finnhub_peers(ticker: str, grouping: str, cache_days: int) -> list[str]:
         return []
     out: list[str] = []
     for g in dict.fromkeys([grouping, "industry"]):   # sub-industry first; widen if it finds nobody
-        r = httpx.get("https://finnhub.io/api/v1/stock/peers", params={"symbol": ticker, "grouping": g, "token": key},
-                      timeout=TIMEOUT)
+        r = httpx.get("https://finnhub.io/api/v1/stock/peers", params={"symbol": ticker, "grouping": g},
+                      headers={"X-Finnhub-Token": key}, timeout=TIMEOUT)
         r.raise_for_status()
         out = [p.upper() for p in (r.json() or []) if isinstance(p, str) and p.upper() != ticker]
         if out:
@@ -111,7 +111,7 @@ def quote(sym: str) -> dict | None:
     key = env("FINNHUB_API_KEY")
     if not key:
         return None
-    r = httpx.get("https://finnhub.io/api/v1/quote", params={"symbol": sym, "token": key}, timeout=TIMEOUT)
+    r = httpx.get("https://finnhub.io/api/v1/quote", params={"symbol": sym}, headers={"X-Finnhub-Token": key}, timeout=TIMEOUT)
     r.raise_for_status()
     q = r.json()
     if not q.get("t") or q.get("dp") is None:
@@ -126,8 +126,8 @@ def earnings(sym: str, d: date, days: int) -> list[dict]:
     if not key:
         return []
     r = httpx.get("https://finnhub.io/api/v1/calendar/earnings",
-                  params={"from": (d - timedelta(days=days)).isoformat(), "to": d.isoformat(), "symbol": sym,
-                          "token": key}, timeout=TIMEOUT)
+                  params={"from": (d - timedelta(days=days)).isoformat(), "to": d.isoformat(), "symbol": sym},
+                  headers={"X-Finnhub-Token": key}, timeout=TIMEOUT)
     r.raise_for_status()
     rows = [x for x in r.json().get("earningsCalendar") or [] if x.get("date")]
     return sorted(({k: x.get(k) for k in ("date", "hour", "epsActual", "epsEstimate", "revenueActual",
@@ -344,7 +344,7 @@ def lookup(settings: Settings, ticker: str, peer: str | None, days: int, *, cuto
          "move": r.get("move"),
          "earnings": [describe_earnings(e, today) for e in (r.get("earnings") or [])],
          "headlines": [{"published_utc": h["published"][:16], "source": h.get("source"), "title": h.get("title"),
-                        "summary": h.get("summary")} for h in (r.get("headlines") or [])]}
+                        "summary": h.get("summary"), "url": h.get("url")} for h in (r.get("headlines") or [])]}
         for r in rows]}
     if cutoff:
         out["note"] = "past alert: only news published before the alert day; moves only for symbols we track"

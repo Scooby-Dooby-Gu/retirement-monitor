@@ -34,7 +34,7 @@ import numpy as np
 import pandas as pd
 
 from .config import DATA_DIR, env
-from .market import nyse_open
+from .market import massive_request, nyse_open
 
 log = logging.getLogger(__name__)
 
@@ -112,8 +112,8 @@ class RateLimiter:
             self.sleep(60.5 - (self.clock() - self.calls[0]))
 
 
-def _http_get(url: str, params: dict) -> httpx.Response:
-    return httpx.get(url, params=params, timeout=60)
+def _http_get(url: str, params: dict | None, key: str) -> httpx.Response:
+    return massive_request(url, params, key)
 
 
 def days_to_fetch(today: date, base: Path | None = None, history_days: int = HISTORY_DAYS) -> list[date]:
@@ -143,7 +143,7 @@ def fetch_days(days: list[date], key: str, base: Path | None = None, *, get=_htt
         for attempt in range(3):
             limiter.wait()
             try:
-                r = get(GROUPED.format(d=d), {"adjusted": "true", "apiKey": key})
+                r = get(GROUPED.format(d=d), {"adjusted": "true"}, key)
             except httpx.HTTPError as e:
                 r = None
                 err = f"{d}: network error {type(e).__name__}"
@@ -199,16 +199,16 @@ def sync_splits(key: str, today: date, base: Path | None = None, *, get=_http_ge
         return 0
     limiter = limiter or RateLimiter()
     url, params, rows = SPLITS, {"execution_date.gte": min(got.values()), "execution_date.lte": str(today),
-                                 "limit": 1000, "apiKey": key}, []
+                                 "limit": 1000}, []
     while url:
         limiter.wait()
-        r = get(url, params)
+        r = get(url, params, key)
         if r.status_code != 200:
             raise RuntimeError(f"splits: HTTP {r.status_code}")
         j = r.json()
         rows += [{k: x[k] for k in ("ticker", "execution_date", "split_from", "split_to")}
                  for x in j.get("results") or []]
-        url, params = j.get("next_url"), {"apiKey": key}
+        url, params = j.get("next_url"), None       # next_url already has everything but the key
     _write(cache / "_splits.json", json.dumps(rows, indent=0))
     return len(rows)
 

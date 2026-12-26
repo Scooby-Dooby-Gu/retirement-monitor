@@ -134,3 +134,30 @@ def test_fetch_closes_marks_stale_symbols_and_raises_when_none_at_all(monkeypatc
     monkeypatch.setattr(market, "_backup", lambda syms, period: ({}, []))
     with pytest.raises(RuntimeError, match="No price data for BBB"):
         market.fetch_closes(["AAA", "BBB"])
+
+
+def test_massive_key_is_in_the_header_and_not_in_the_address_or_the_error(monkeypatch):
+    import httpx
+    sent = []
+
+    def fake(url, **kw):
+        assert kw["follow_redirects"] is False
+        sent.append(httpx.Request("GET", url, params=kw["params"], headers=kw["headers"]))
+        return httpx.Response(401, request=sent[-1])
+
+    monkeypatch.setenv("MASSIVE_API_KEY", "sekret")
+    monkeypatch.setattr(market, "_massive_wait", lambda: None)
+    monkeypatch.setattr(httpx, "get", fake)
+    with pytest.raises(httpx.HTTPStatusError) as err:
+        market._massive_get("ticker/AAA/range/1/day/2026-12-01/2026-12-02")
+    assert "sekret" not in str(err.value) and "sekret" not in str(sent[0].url)
+    assert sent[0].headers["Authorization"] == "Bearer sekret"
+
+
+@pytest.mark.parametrize("url", ["https://example.com/v2/aggs", "http://api.massive.com/v2/aggs",
+                                 "https://api.massive.com.example.com/v2/aggs"])
+def test_massive_key_goes_to_no_other_host(monkeypatch, url):
+    import httpx
+    monkeypatch.setattr(httpx, "get", lambda *a, **k: pytest.fail("request sent"))
+    with pytest.raises(ValueError, match="not Massive's API"):
+        market.massive_request(url, None, "sekret")

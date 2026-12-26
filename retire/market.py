@@ -92,6 +92,17 @@ _massive_calls: deque[float] = deque()
 _massive_lock = threading.Lock()
 
 
+def massive_request(url: str, params: dict | None, key: str, timeout: float = 60) -> httpx.Response:
+    """GET from Massive with the key in a header: a key in the address ends up in error messages and logs.
+    Only Massive's own API gets the key (`next_url` comes from a response), and redirects aren't followed.
+    For a `next_url` pass params=None, because params would replace its page marker."""
+    u = httpx.URL(url)
+    if u.scheme != "https" or u.host != httpx.URL(MASSIVE_API).host:
+        raise ValueError(f"not Massive's API: {u.scheme}://{u.host}")
+    return httpx.get(url, params=params, headers={"Authorization": f"Bearer {key}"}, timeout=timeout,
+                     follow_redirects=False)
+
+
 def _massive_wait() -> None:
     """Block until another call fits in the free plan's 5 calls a minute."""
     with _massive_lock:
@@ -111,8 +122,8 @@ def _massive_get(path: str) -> list[dict]:
         raise RuntimeError("MASSIVE_API_KEY is not set")
     for attempt in range(2):
         _massive_wait()
-        resp = httpx.get(f"{MASSIVE_API}/{path}", params={"adjusted": "true", "sort": "asc", "limit": 50000,
-                                                           "apiKey": key}, timeout=30)
+        resp = massive_request(f"{MASSIVE_API}/{path}", {"adjusted": "true", "sort": "asc", "limit": 50000}, key,
+                               timeout=30)
         if resp.status_code == 429 and attempt == 0:     # over the limit anyway (another process): wait once
             time.sleep(61)
             continue
@@ -213,7 +224,8 @@ def finnhub_quotes(symbols: list[str], timeout: float = 10) -> dict[str, tuple[p
 
     def one(sym):
         try:
-            r = httpx.get("https://finnhub.io/api/v1/quote", params={"symbol": sym, "token": key}, timeout=timeout)
+            r = httpx.get("https://finnhub.io/api/v1/quote", params={"symbol": sym},
+                          headers={"X-Finnhub-Token": key}, timeout=timeout)
             r.raise_for_status()
             q = r.json()
             if q.get("t") and q.get("c"):

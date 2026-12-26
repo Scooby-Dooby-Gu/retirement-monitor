@@ -53,7 +53,8 @@ def finnhub(ticker: str, days: int, as_of: datetime | None = None) -> list[Item]
     today = as_of.date() if as_of else date.today()
     resp = httpx.get(
         "https://finnhub.io/api/v1/company-news",
-        params={"symbol": ticker, "from": (today - timedelta(days=days)).isoformat(), "to": today.isoformat(), "token": key},
+        params={"symbol": ticker, "from": (today - timedelta(days=days)).isoformat(), "to": today.isoformat()},
+        headers={"X-Finnhub-Token": key},
         timeout=20,
     )
     resp.raise_for_status()

@@ -93,17 +93,16 @@ def fetch_splits() -> list[dict]:
     config.load_settings()
     key, limiter = config.env("MASSIVE_API_KEY"), breadth_build.RateLimiter()
     url, rows = breadth_build.SPLITS, []
-    params = {"execution_date.gte": SPLITS_FROM, "execution_date.lte": SPLITS_TO, "limit": 1000, "apiKey": key}
+    params = {"execution_date.gte": SPLITS_FROM, "execution_date.lte": SPLITS_TO, "limit": 1000}
     while url:
         limiter.wait()
-        r = breadth_build._http_get(url, params)
+        r = breadth_build._http_get(url, params, key)
         if r.status_code != 200:
             raise RuntimeError(f"splits: HTTP {r.status_code}")
         j = r.json()
         rows += [{k: x[k] for k in ("ticker", "execution_date", "split_from", "split_to")}
                  for x in j.get("results") or []]
-        url = f"{j['next_url']}&apiKey={key}" if j.get("next_url") else None    # params would drop the page marker
-        params = None
+        url, params = j.get("next_url"), None       # params would drop the page marker
     return rows
 
 

@@ -22,7 +22,7 @@ class FakeFinnhub:
     def __init__(self):
         self.calls = []
 
-    def __call__(self, url, params=None, timeout=None):
+    def __call__(self, url, params=None, headers=None, timeout=None):
         self.calls.append((url.rsplit("/", 1)[-1], dict(params)))
         sym = params.get("symbol")
         if url.endswith("/stock/peers"):
