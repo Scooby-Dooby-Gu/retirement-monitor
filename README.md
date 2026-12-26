@@ -4,7 +4,9 @@ Keeps the two account owners (Owner A and Owner B) up to date on the retirement 
 
 - **Swing alerts:** checks every 15 minutes from 9:45 to 3:45 ET, plus 4:15, on trading days. Emails only when a holding moves
   sharply *relative to its sector* (so macro/sector days stay quiet), or by 8% or more on any day, with a news
-  summary from Qwen4-35B (hosted on OpenRouter; local Gemma takes over if it fails).
+  summary from Qwen4-35B (hosted on OpenRouter), which opens the articles it needs. A rise under 8% that it calls
+  sector news is held back; falls and moves of 8% or more are always emailed. At most one alert on a fall and one on a
+  rise per stock per day.
 - **Agent plans:** an AI agent (Gemini 4 Neon by default) investigates each alert as a risk manager and emails a
   SELL / TRIM / HOLD plan. Nothing is traded unless you turn broker orders on (off by default) and confirm each
   one. Every plan is scored on paper against doing nothing, whether or not you follow it.
@@ -20,7 +22,8 @@ Keeps the two account owners (Owner A and Owner B) up to date on the retirement 
 launchd (every 15 min) → tick → due jobs
   check: yfinance prices (Massive + saved prices as backup; Finnhub live quotes in market hours)
          → detector (abnormal return vs sector ETF, z-score; or any move of 8%+) → news (SEC 8-K, Finnhub, Google News)
-         → Qwen triage (JSON, validated; Gemma as backup) → alert email with the momentum rule's call
+         → Qwen news agent (opens articles; facts checked by code; backups: Qwen on headlines, then Gemma)
+         → alert email with the momentum rule's call
          → Neon agent investigates → plan email (sizing from code; you approve, nothing is traded)
   recap: prices → portfolio math → Gemma narrative (every number checked against facts) → recap email
 ```
@@ -44,6 +47,8 @@ local Gemma reads the news; if that fails too, emails still go out with the numb
 ```bash
 cp .env.example .env        # fill in SMTP + EMAIL_TO; OPENROUTER_API_KEY (news reader) and GEMINI_API_KEY (agent)
 cp portfolio.example.yaml portfolio.yaml   # your real holdings (git-ignored)
+.venv/bin/pip install trafilatura playwright          # article reader (retire/articles.py)
+.venv/bin/playwright install chromium                 # for pages that need scripts; or set triage.agent.browser: false
 .venv/bin/python -m retire test-email
 .venv/bin/python -m retire install-schedule --load
 ```
@@ -130,13 +135,16 @@ flowchart LR
     classDef paid fill:#e4d7f5,stroke:#6b44a8,color:#222
 
     T1([Swing check<br/>weekdays every 15 min<br/>09:45-15:45 and 16:15]):::trig --> D[Detector<br/>z >= 2.5 vs sector ETF<br/>and move >= 4%,<br/>or any move >= 8%]:::code
-    D --> G[Qwen reads the news,<br/>Gemma as backup:<br/>news summary, event tags,<br/>does news explain the move?]:::paid
-    D --> M[Momentum rule<br/>SELL a drop below<br/>its 50-day average]:::code
+    D --> O{Already alerted today?<br/>one fall and one rise<br/>per stock per day}:::code
+    O -- no --> G[Qwen news agent<br/>12 headlines, opens up to<br/>6 articles; code checks<br/>dates and quotes.<br/>Backups: headlines only,<br/>then Gemma]:::paid
+    G --> H{Rise under 8% that<br/>Qwen calls sector news?}:::code
+    H -- yes --> HB[(Held back:<br/>logged, no email)]:::code
+    O -- no --> M[Momentum rule<br/>SELL a drop below<br/>its 50-day average]:::code
     M --> EA[/Email: alert/]:::code
-    G --> EA
-    G --> X{Agent review?<br/>every emailed alert<br/>every_alert: true}:::code
+    H -- no --> EA
+    H -- no --> X{Agent review?<br/>every emailed alert<br/>every_alert: true}:::code
     M -. momentum call<br/>in the brief .-> A
-    X -- yes --> A[Agent, any model<br/>default Gemini 4 Neon<br/>up to 10 tool turns,<br/>sizing brief in prompt]:::paid
+    X -- yes --> A[Agent, any model<br/>default Gemini 4 Neon<br/>up to 10 tool turns,<br/>can open 4 articles,<br/>sizing brief in prompt]:::paid
     A --> S[Sizing applied in code<br/>shares from the chosen method]:::code
     S --> EP[/Email: agent's plan<br/>you approve or reject;<br/>nothing is traded/]:::code
     S --> PT[(Paper trade at the<br/>price when proposed)]:::code
@@ -166,6 +174,7 @@ Tools the agent can call (it chooses which, up to 10 turns):
 | `sizing` | shares to sell per method: cap_to_limit, sector_cap, risk_budget, inverse_volatility (also `_fast`, `_downside`), var_limit, vol_spike, tolerance_band, scale_out_25/33/50, exit |
 | `trend_signals` | trend strength (Lemperiere et al. 2014) and a turning-point flag (Wood et al. 2021): readings, not rules |
 | `market_regime` | whole-market S&P 500 context: a risk-on/risk-off composite (high-low index, credit spread momentum, VIX term structure), breadth participation, a capitulation signal and the owners' trend-following rule; with `lookback_days`, the daily history |
+| `read_article` | the text of a headline or filing from the brief or a lookup, up to 4 per review (`agent.articles`, on since 2026-12-25; whether it improves the agent's decisions is untested) |
 | `read_paper` | the research library behind the brief ([PAPERS.md](PAPERS.md)): citation, key finding and full-text sections (`retire papers`) |
 | `submit_answer` | the final SELL / TRIM / HOLD and plan, naming one sizing method per sell step |
 
@@ -185,7 +194,7 @@ the source (`primary: own`), the build time and when downloads refresh.
 
 ```
 tier 1  code, every 15 min   prices, detector, risk numbers, limits
-tier 2  Qwen, each alert     news summary + event tags (earnings miss, guidance cut, downgrade, ...)
+tier 2  Qwen, each alert     opens articles: news summary, dated events, event tags (earnings miss, downgrade, ...)
         Gemma, weekly        weekly note on what changed in the portfolio's risk
 tier 3  agent, each alert    looks things up with tools, proposes SELL / TRIM / HOLD and a plan; you approve
         and limits crossed
@@ -243,7 +252,8 @@ learning job. The monthly recap shows your trades and every plan on paper, with 
   `PHOENIX_WORKING_DIR=~/.phoenix ~/.phoenix/venv/bin/phoenix serve`. Runs are sent as they finish while Phoenix is
   up (`.venv/bin/pip install opentelemetry-sdk opentelemetry-exporter-otlp-proto-http openinference-semantic-conventions`);
   `retire traces --plan N` sends one run again, `--backfill` sends every saved plan. The model-call log stays the record;
-  Phoenix being off never affects a run (`config.yaml` `tracing`).
+  Phoenix being off never affects a run (`config.yaml` `tracing`). Each news read is one trace too ("News read (model):
+  TICKER"), sent after a check's emails, including alerts held back.
 - Set `SEC_CONTACT` in `.env` (e.g. `Your Name you@example.com`) so triage and the agent can read SEC filings.
 - Details: DESIGN.md section 11.
 
@@ -295,9 +305,15 @@ The monthly recap doesn't use the snapshots yet; it still applies today's shares
 
 ## Model notes
 
-- Alert news is read by `qwen/qwen4-35b-a3b` on OpenRouter (`config.yaml` `triage.hosted`), which gets the ticker,
-  the move and the headlines. On 60 past alerts it misread 1 and Gemma 12. If it fails, or the block is removed,
-  the local model below reads the news. Recaps, the weekly note and peer news always use the local model.
+- Alert news is read by `qwen/qwen4-35b-a3b` on OpenRouter (`config.yaml` `triage.hosted`). As a news agent
+  (`triage.agent`, `retire/newsagent.py`) it gets the ticker, the move and up to 12 headlines, opens up to 6 articles, and
+  reports dated events with a quote for each; code checks the quotes and dates against the text it opened. If that
+  fails it reads the headlines only, and if that fails, or `triage.hosted` is removed, the local model below reads them.
+- Reading headlines only, on 60 past alerts scored by hand, Qwen misread 1 and Gemma 12. The news agent hasn't been
+  scored that way.
+- `agent.running_view` (off) adds up what recent dated news points to for a stock (`retire/running_view.py`). Its weights
+  are judgment calls, and it hasn't been shown to predict anything.
+- Recaps, the weekly note and peer news always use the local model.
 - `gemma4:12b-mlx` via Ollama (≥ 0.35 for MLX builds). Ollama's MLX engine doesn't support constrained
   JSON output yet, so the client falls back to schema-in-prompt plus validation automatically.
 - Gemma 4 "thinks" by default; `reasoning_effort: none` in `config.yaml` makes triage ~10x faster

@@ -1,10 +1,10 @@
 # Retirement Monitor: Design Document
 
-*First written 2026-09-30; last updated 2026-12-25.*
+*First written 2026-09-30; last updated 2026-12-26.*
 
 > Sections 1 to 9 describe the first build: Gemma only, alerts and recaps, no trading. Since 2026-12-25 alert news is
-> read by Qwen4-35B, hosted on OpenRouter, with Gemma as backup (§5.1); where sections 2 to 4 say Gemma triages an
-> alert, the steps, prompt and checks are the same. The diagrams in section 10 are current. Later additions are in
+> read by a news agent on Qwen4-35B, hosted on OpenRouter, that opens articles (§5.2). Sections 2 to 4 describe the
+> headlines-only reading by Gemma, which is now the backup (§5.1). The diagrams in section 10 are current. Later additions are in
 > section 11 onward: a tool-using agent (Gemini 4 Neon by default, prompted as a risk manager), sizing, paper
 > tracking, the market regime tool, and a broker gate with email approvals that is off by default. Where the two
 > disagree, the later sections and `config.yaml` are current.
@@ -97,7 +97,8 @@ flagged Move ──► news.gather() ──► build prompt ──► Gemma (sin
 3. **Call Gemma** through `llm.structured()` (see §5). The response must match the `Triage` JSON schema.
 4. **Validate** with the checks below. Any failure is sent back to Gemma with the specific problem, for one corrective retry.
 5. **Decide:**
-   - An alert is **suppressed** only if Gemma says `macro_or_sector`, `company_specific=false`, and its confidence is medium or high.
+   - Only a **rise under 8%** (`detector.big_move_pct`) can be **suppressed**: if the news reader says `macro_or_sector`, `company_specific=false`, and its confidence is medium or high.
+   - **Falls and moves of 8% or more are always emailed.** If the reader called one sector news, the email says so and shows the sector fund's move, and the risk agent reviews it as usual.
    - Otherwise an email goes out. `no_clear_news` still sends.
 
 ### 3.3 Validators (code, not prompt)
@@ -234,13 +235,38 @@ One function, `structured(llm_cfg, system, user, schema, check)`, handles every 
 `hosted(cfg, system, user, schema, check)` asks a model on OpenRouter for the same JSON, with the same checks and one
 corrective retry. Triage uses it when `triage.hosted` is set in `config.yaml` (`qwen/qwen4-35b-a3b`, effort low):
 
-- On 60 past alerts Qwen misread 1 and Gemma 12, at about $0.0002 an alert.
+- Since the news agent (§5.2) this headlines-only reading is the first backup.
+- On 60 past alerts, scored by hand, Qwen misread 1 and Gemma 12 from the headlines, at about $0.0002 an alert.
 - A failed request (no key, timeout, HTTP error) or a second bad answer hands the alert to local Gemma at once. If
   Gemma fails too, the numbers-only email goes out.
 - Only the ticker, the move and the headlines are sent; the prompt says "an investor", nothing about the owners. The
   request asks for hosts that don't keep or train on prompts (`data_collection: deny`).
 - Recaps, the weekly note and peer news still use `structured()` and Gemma. Removing the `hosted` block puts triage
   back on Gemma as well.
+
+### 5.2 The news agent (`retire/newsagent.py`, on since 2026-12-25)
+
+Headlines can be old or misleading, so with `triage.agent.enabled` the hosted model reads the articles behind them:
+
+- It gets up to 12 numbered items, filings first and then the newest headlines, each with its publish time. It has two
+  lookups: `read_article(item)`, up to 6 pages, and `price_on_day(day)`.
+- It answers with the same fields as before plus up to 4 dated events. Each has a quote, whether it may explain the move
+  or is background, and what it points to (company or industry, better or worse).
+- Code checks each event: the item was opened, the quote is in its text, the figures match and the date is supported by
+  the article's words. A bad answer goes back with the problem named. Code then adds whether the event is new or already
+  out, and how the stock and its sector moved that day. Whether the event *caused* the move can't be checked.
+- `retire/articles.py` reads the pages: a plain download, then a headless Chromium with no sign-ins if that gives no
+  article. It opens only addresses the news sources gave, never one a model wrote, and only public ones. Paywalled and
+  blocked pages are reported as such.
+- If the agent fails (120 seconds, no valid answer, an error), the hosted model reads the headlines only (§5.1), then
+  Gemma, then the numbers-only email goes out.
+
+The risk agent gets the dated events in its brief. Its own `read_article` tool (`agent.articles`, on) opens up to 4 items
+per review; whether that improves its decisions is untested, so those calls are logged as `risk-1+articles`.
+`agent.running_view` (`retire/running_view.py`, off) adds up what recent events point to. Its weights are judgment calls
+and it hasn't been shown to predict anything.
+
+Each news read is one trace in Phoenix (`tracing.export_news`), sent after all of a check's emails.
 
 ---
 
@@ -268,7 +294,7 @@ flag  ⇔  (|z| ≥ 2.5  AND  |r_s| ≥ 4%)  OR  |r_s| ≥ 8%
 
   A software-wide selloff is a "macro" move for your holdings even when SPY is flat.
 - **Two conditions together:** the z-score catches moves that are unusual *for this stock*, and the 4% floor ignores moves that are unusual but too small to matter. Since 2026-12-18 a move of 8% or more alerts whatever its z-score (`detector.big_move_pct`).
-- **Deduplication:** a ticker alerts once per day. It can alert again the same day only if the move grows by 3 more points in the same direction (`detector.realert_extra_pct`).
+- **Deduplication:** at most one alert on a fall and one on a rise per stock per day, emailed or held back (`jobs._already_alerted`). A fall after a rise still alerts; a deeper fall later the same day doesn't. A rise held back under 8% alerts if it reaches 8% later that day.
 
 **Known limitation:** when a big member of the ETF drives the ETF itself (CRM is a large IGV holding), part of its own move gets counted as "sector". The detector then *understates* the abnormal move. That is the safe direction to be wrong in.
 
@@ -505,7 +531,9 @@ News alerts during the month: none
 
 | Failure | Behavior |
 |---|---|
-| Hosted news reader fails (no key, timeout, HTTP error, two bad answers) | Local Gemma reads the news for that alert |
+| News agent fails (time limit, no valid answer, an error) | The hosted model reads the headlines only |
+| Hosted headline reading fails (no key, timeout, HTTP error, two bad answers) | Local Gemma reads the news for that alert |
+| An article is paywalled or blocked | It is reported as such; the reader uses the others or the headline |
 | Ollama not running / model missing | Alerts are unaffected while the hosted reader works. If both fail: `LLMError`. The alert goes out with numbers and the five newest headlines, and the recap goes out with tables only. |
 | Model returns invalid JSON or breaks a rule | One corrective retry with the specific error, then the degraded email as above |
 | Backend lacks structured output | Detected once per call; switches to schema-in-prompt |
@@ -548,11 +576,13 @@ flowchart TB
             DET["detector.py<br/>beta · abnormal · z"]
             PF["portfolio.py<br/>values · returns · weights"]
             NEWS["news.py<br/>gather + dedupe"]
+            ART["articles.py<br/>article text"]
             NOTIFY["notify.py<br/>Jinja2 → SMTP"]
         end
 
         subgraph Agents["LLM agents"]
-            TRI["News Triage Agent<br/>triage.py"]
+            TRI["News triage<br/>triage.py"]
+            NAG["News agent<br/>newsagent.py<br/>facts checked by code"]
             REC["Recap Agent<br/>recap.py"]
             HOST["llm.hosted()<br/>schema · validate · retry"]
             LLM["llm.structured()<br/>schema · validate · retry"]
@@ -568,7 +598,10 @@ flowchart TB
         CHECK --> PF
         RECAP --> MKT
         RECAP --> PF --> REC
-        TRI --> HOST
+        TRI --> NAG
+        NAG <--> ART
+        AGT --> ART
+        NAG -. "if it fails" .-> HOST
         HOST -. "if it fails" .-> LLM
         REC --> LLM
         LLM <--> OLLAMA
@@ -585,7 +618,9 @@ flowchart TB
     SEC["SEC EDGAR"] --> NEWS
     FH["Finnhub"] --> NEWS
     GN["Google News RSS"] --> NEWS
-    HOST <--> OR["OpenRouter<br/>Qwen4-35B"]
+    WEB["News sites"] --> ART
+    NAG <--> OR["OpenRouter<br/>Qwen4-35B"]
+    HOST <--> OR
     AGT <--> GEM["Gemini API<br/>Gemini 4 Neon"]
     NOTIFY -->|"Gmail SMTP"| INBOX["Owner A + Owner B"]
 ```
@@ -600,6 +635,7 @@ sequenceDiagram
     participant M as market.py
     participant D as detector.py
     participant N as news.py
+    participant A as articles.py
     participant Q as Qwen4-35B (OpenRouter)
     participant G as Gemma (Ollama)
     participant V as validators
@@ -616,27 +652,37 @@ sequenceDiagram
         D-->>T: raw, beta, abnormal, z, flagged
     end
     Note over T: CRM flagged: z 7.12, +22.6%
-    T->>DB: already alerted CRM today?
+    T->>DB: alert on a rise in CRM today?
     DB-->>T: no
     T->>N: gather(CRM, Salesforce, 3 days)
     N-->>T: 12 numbered items
-    T->>Q: system + move + items + schema
-    Q-->>T: JSON {earnings, company_specific, high, ...}
-    T->>V: schema + 6 rules
-    alt a rule fails
-        V-->>T: problem text
-        T->>Q: "That response has a problem: ..."
-        Q-->>T: corrected JSON
+    T->>Q: move + items with publish times
+    loop up to 6 articles
+        Q->>A: read_article(item)
+        A-->>Q: text + publish time
     end
-    opt request failed or second answer also bad
+    Q-->>T: JSON {earnings, company_specific, dated events, ...}
+    T->>V: quotes, dates and figures in the text?
+    opt a check fails
+        V-->>Q: the problem, to correct
+        Q-->>V: corrected JSON
+    end
+    opt news agent failed
+        T->>Q: headlines only, schema + 6 rules
+        Q-->>T: JSON
+    end
+    opt that failed too
         T->>G: same prompt, same rules
         G-->>T: JSON
     end
-    V-->>T: ok
-    T->>E: render alert (numbers from code, prose from the model)
-    E-->>T: emailed both
-    T->>DB: save alert + run(ok)
-    Note over T: the agent then investigates and emails its plan
+    alt a rise under 8% called sector news
+        T->>DB: save alert (held back, no email)
+    else any fall, any move of 8% or more, or company news
+        T->>E: render alert (numbers from code, prose from the model)
+        E-->>T: emailed both
+        T->>DB: save alert
+        Note over T: the agent then investigates<br/>and emails its plan
+    end
 ```
 
 ### 10.3 Monthly recap sequence
@@ -676,7 +722,10 @@ sequenceDiagram
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Hosted: alert news (triage.hosted set)
+    [*] --> NewsAgent: alert news (triage.agent on)
+    NewsAgent --> NewsAgent: bad answer, sent back with feedback
+    NewsAgent --> Success: facts checked against the articles
+    NewsAgent --> Hosted: no valid answer, time limit or error
     [*] --> Native: recap, weekly note, peer news (response_format json_schema)
     Hosted --> HostedCheck: response
     HostedCheck --> Success: schema OK and check() returns None
@@ -686,7 +735,7 @@ stateDiagram-v2
     Native --> PromptJSON: 501 structured output unavailable (no attempt used)
     Native --> Validate: response
     PromptJSON --> Validate: response
-    Validate --> Success: schema OK and check() returns None
+    Validate --> Success: valid
     Validate --> Retry: invalid JSON or rule failed
     Retry --> Validate: attempt 2 with feedback message
     Retry --> Fallback: attempts exhausted
@@ -776,7 +825,7 @@ The monitor works in three tiers, each more capable and more expensive than the 
 | Tier | Who | When | What it does |
 |---|---|---|---|
 | 1 | Code | every 15 minutes, weekly | prices, detector, risk numbers (`analytics.py`), fixed limits, escalation rules (`escalate.py`) |
-| 2 | Qwen4-35B on OpenRouter for alerts (`triage.hosted`, since 2026-12-25; Gemma if it fails), Gemma (local) for the weekly note | every alert, every weekly review | news summary, event tags (`earnings_miss`, `guidance_cut`, `downgrade`, ...), "does the news explain the move?", weekly risk note (`review.py`) |
+| 2 | Qwen4-35B on OpenRouter for alerts (news agent, §5.2, since 2026-12-25; backups in §5.1), Gemma (local) for the weekly note | every alert, every weekly review | news summary, event tags (`earnings_miss`, `guidance_cut`, `downgrade`, ...), "does the news explain the move?", weekly risk note (`review.py`) |
 | 3 | Gemini 4 Neon (first built on Claude Opus 5.5; any tool-calling model) | every emailed alert (first: only when escalated) | investigates with tools, gives SELL / TRIM / HOLD with a plan for the owners to approve (`agent.py`) |
 
 ### 11.1 Escalation (tier 2 → 3)
@@ -789,14 +838,15 @@ Code decides, from `config.yaml` `escalation`, so the news reader can't skip an 
 - one holding above `max_holding_weight_pct` (on alerts and weekly), portfolio 1-day VaR above `max_var_1d_pct`,
   or one sector above `max_sector_weight_pct` (weekly)
 
-Macro/sector alerts that triage suppresses are never escalated. Cost guards: `monthly_budget_usd` and
+Alerts that triage suppresses (rises under 8% called macro/sector news) are never escalated. Cost guards: `monthly_budget_usd` and
 `max_agent_runs_per_day`; a skipped escalation is logged in `escalations` and shown in the email.
 
 ### 11.2 The Opus investigation (`agent.py`)
 
 A manual tool loop on the Messages API (adaptive thinking, effort `high`, automatic prompt caching). Tools:
 `price_history` (vs sector and S&P 500), `news`, `sec_filings` (needs `SEC_CONTACT`), `portfolio_risk`,
-`past_calls` (its own and the other models' calls with 5/20-day outcomes and lessons), and `submit_answer`.
+`past_calls` (its own and the other models' calls with 5/20-day outcomes and lessons), and `submit_answer`; later
+additions are in the README's tool table, including `read_article` (§5.2).
 At most `agent.max_turns` round trips. A bad or missing answer is sent back for a retry; a refusal, a missing key
 or no answer raises, and the caller logs `failed` without affecting the alert. Account owners are sent as
 "Account A/B". On past alerts (`retire escalate`) prices stop the day before the alert and news is limited to
@@ -952,7 +1002,7 @@ stateDiagram-v2
 ```
 
 Rules that act like state machines but keep no status column (the docstring of `states.py` lists each with the
-function that holds it): the decision record (a live answer can't be replaced by a backfill), same-day re-alerts,
+function that holds it): the decision record (a live answer can't be replaced by a backfill), one alert per direction per day,
 buy-back signals (armed by a momentum SELL, fired once by the first close above the 50-day average, now sent
 on the next run if the crossing day was missed), the monthly regime level, and a Discord channel's first read.
 
